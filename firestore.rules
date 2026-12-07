@@ -1,0 +1,120 @@
+rules_version = '2';
+
+// All client writes are denied: associations, vendors, officers, counters and scans are written only by
+// Cloud Functions / Admin SDK. Officers = custom claim `officer: true` AND an active officers/{uid} doc.
+// Staff = any role claim (officer, inspector, streetSweeper, ccto, admin); staff may read only their
+// own officers/{uid} doc. activationTokens (hashed activation links) and staffDevices (enrolled
+// phones: secret + PIN hashes) are server-only: no client, not even an admin, can read or write them.
+// Tiers (Amendment A): a Super Admin has EVERY role claim expanded (officer, inspector, streetSweeper,
+// ccto, admin, superAdmin) and every role in its doc, so the checks below need no special case.
+// `superAdmin` alone grants nothing here: an unexpanded { superAdmin: true } token is denied.
+// Street Sweepers v2: sweeperDistricts, sweeperRoutes, sweeperCleaners and sweeperAssignments are
+// readable by active Street Sweepers staff (claim `streetSweeper` AND an active officers doc whose
+// `roles`, when present, still include streetSweeper); only the sweeper callables write them.
+// sweeperCheckIns (GPS fixes and photo paths) is server-only: no client, not even a Super Admin.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function hasOfficerClaim() {
+      return signedIn() && request.auth.token.get('officer', false) == true;
+    }
+
+    function hasStaffClaim() {
+      return signedIn() && (
+        request.auth.token.get('officer', false) == true
+        || request.auth.token.get('inspector', false) == true
+        || request.auth.token.get('streetSweeper', false) == true
+        || request.auth.token.get('ccto', false) == true
+        || request.auth.token.get('admin', false) == true
+      );
+    }
+
+    function officerDocPath() {
+      return /databases/$(database)/documents/officers/$(request.auth.uid);
+    }
+
+    // Like requireStaff in the functions: when the doc has `roles`, it must still include officer,
+    // so a role removed by an admin stops working before the ID token refreshes.
+    function isActiveOfficer() {
+      return hasOfficerClaim()
+        && exists(officerDocPath())
+        && get(officerDocPath()).data.active == true
+        && (!('roles' in get(officerDocPath()).data) || 'officer' in get(officerDocPath()).data.roles);
+    }
+
+    // Like isActiveOfficer, for the Street Sweepers module (same checks as requireStaff(['streetSweeper'])).
+    function isActiveSweeperStaff() {
+      return signedIn() && request.auth.token.get('streetSweeper', false) == true
+        && exists(officerDocPath())
+        && get(officerDocPath()).data.active == true
+        && (!('roles' in get(officerDocPath()).data) || 'streetSweeper' in get(officerDocPath()).data.roles);
+    }
+
+    // Written by importVendors from the association list titles; the portal reads them for its form.
+    match /associations/{code} {
+      allow read: if isActiveOfficer();
+      allow write: if false;
+    }
+
+    match /vendors/{vendorId} {
+      allow read: if isActiveOfficer();
+      allow write: if false;
+    }
+
+    match /officers/{uid} {
+      allow read: if hasStaffClaim() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /counters/{counterId} {
+      allow read, write: if false;
+    }
+
+    match /scans/{scanId} {
+      allow read, write: if false;
+    }
+
+    // Server-only (Cloud Functions): explicit denies so the intent is clear and tested.
+    match /activationTokens/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /staffDevices/{deviceId} {
+      allow read, write: if false;
+    }
+
+    // Street Sweepers v2: read-only for active sweeper staff; written only by Cloud Functions.
+    match /sweeperDistricts/{id} {
+      allow read: if isActiveSweeperStaff();
+      allow write: if false;
+    }
+
+    match /sweeperRoutes/{id} {
+      allow read: if isActiveSweeperStaff();
+      allow write: if false;
+    }
+
+    match /sweeperCleaners/{id} {
+      allow read: if isActiveSweeperStaff();
+      allow write: if false;
+    }
+
+    match /sweeperAssignments/{id} {
+      allow read: if isActiveSweeperStaff();
+      allow write: if false;
+    }
+
+    // Server-only: GPS fixes and photo paths of route check-ins (submitRouteCheckIn).
+    match /sweeperCheckIns/{id} {
+      allow read, write: if false;
+    }
+
+    // Deny everything not matched above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

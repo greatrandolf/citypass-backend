@@ -1,0 +1,37 @@
+{
+  "name": "citypass-functions",
+  "private": true,
+  "main": "lib/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "build:watch": "tsc --watch",
+    "lint": "tsc --noEmit && tsc -p tsconfig.dev.json",
+    "test": "vitest run",
+    "test:emulator": "npm run build && npm run qr:keygen -- --if-missing && TMPDIR=$(mktemp -d) CITYPASS_TEST_FUNCTIONS_HOST=127.0.0.1:15001 firebase emulators:exec --config ../firebase.test.json --project demo-citypass --only auth,firestore,storage,functions \"npx vitest run --config vitest.emulator.config.ts\"",
+    "qr:keygen": "tsx scripts/qr-keygen.ts",
+    "grant-officer": "tsx scripts/grant-officer.ts",
+    "migrate-admin-tiers": "tsx scripts/migrate-admin-tiers.ts",
+    "seed:sweepers": "tsx scripts/seed-sweepers-emulator.ts",
+    "dev:check-in": "tsx scripts/dev-check-in.ts",
+    "serve": "npm run build && npm run qr:keygen -- --if-missing && firebase emulators:start",
+    "shell": "npm run build && firebase functions:shell",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log"
+  },
+  "dependencies": {
+    "firebase-admin": "^14.5.1",
+    "firebase-functions": "^7.4.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@types/node": "^22.20.6",
+    "firebase": "^13.4.0",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.12"
+  }
+}

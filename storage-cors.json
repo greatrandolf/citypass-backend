@@ -1,0 +1,16 @@
+[
+  {
+    "origin": [
+      "https://cebucitypass.com",
+      "https://www.cebucitypass.com",
+      "https://citypass-29c3b.web.app",
+      "https://citypass-29c3b.firebaseapp.com",
+      "https://citypass-portal.expo.app",
+      "http://localhost:8081",
+      "http://localhost:8091"
+    ],
+    "method": ["GET", "HEAD"],
+    "responseHeader": ["Content-Type"],
+    "maxAgeSeconds": 3600
+  }
+]

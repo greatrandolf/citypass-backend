@@ -1,0 +1,58 @@
+rules_version = '2';
+
+// Officers (custom claim `officer: true`) can read vendor photos and upload JPEG/PNG photos up to
+// 2 MB to vendor-photos/{vendorId}/{file}. Inspectors (claim `inspector: true`, the scanner app) can
+// only read them, for the face check on a scan result. Deletes and every other path are denied.
+// A Super Admin has every role claim expanded (Amendment A), so it passes as an officer; `superAdmin`
+// alone grants nothing.
+//
+// scan-reports/{scanId}/{requestId}.jpg (scan-report-photo, Amendment A1): the ID-card photo a scanner
+// sends with a report, one object per callable request (the scan doc's reportPhotoPath links the one
+// kept). Only the `recordScanAction` callable writes it (Admin SDK, after its own ownership, status,
+// size and JPEG checks), so no client may write or delete anything there. Admins (claim `admin`; an
+// expanded Super Admin has it) may read it. Scanners cannot read it back.
+//
+// sweeper-check-ins/{routeId}/{checkInId}.jpg (Street Sweepers v2): route check-in photos, written
+// only by the `submitRouteCheckIn` callable (Admin SDK). No client may write or delete them; holders of
+// the `streetSweeper` claim (an expanded Super Admin has it) may read them. Claim-only, like the rules
+// above (no firestore.get()).
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isOfficer() {
+      return request.auth != null && request.auth.token.get('officer', false) == true;
+    }
+
+    function isInspector() {
+      return request.auth != null && request.auth.token.get('inspector', false) == true;
+    }
+
+    function isAdmin() {
+      return request.auth != null && request.auth.token.get('admin', false) == true;
+    }
+
+    function isSweeperStaff() {
+      return request.auth != null && request.auth.token.get('streetSweeper', false) == true;
+    }
+
+    match /vendor-photos/{allPaths=**} {
+      allow read: if isOfficer() || isInspector();
+    }
+
+    match /vendor-photos/{vendorId}/{fileName} {
+      allow create, update: if isOfficer()
+        && vendorId.matches('^CEB-VND-[0-9]{4}-[0-9]{4}$')
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png)');
+    }
+
+    match /scan-reports/{allPaths=**} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /sweeper-check-ins/{allPaths=**} {
+      allow read: if isSweeperStaff();
+      allow write: if false;
+    }
+  }
+}
