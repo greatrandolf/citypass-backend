@@ -2,11 +2,11 @@ rules_version = '2';
 
 // All client writes are denied: associations, vendors, officers, counters and scans are written only by
 // Cloud Functions / Admin SDK. Officers = custom claim `officer: true` AND an active officers/{uid} doc.
-// Staff = any role claim (officer, inspector, streetSweeper, ccto, admin); staff may read only their
+// Staff = any role claim (officer, inspector, streetSweeper, ccto, ciLocation, admin); staff may read only their
 // own officers/{uid} doc. activationTokens (hashed activation links) and staffDevices (enrolled
 // phones: secret + PIN hashes) are server-only: no client, not even an admin, can read or write them.
 // Tiers (Amendment A): a Super Admin has EVERY role claim expanded (officer, inspector, streetSweeper,
-// ccto, admin, superAdmin) and every role in its doc, so the checks below need no special case.
+// ccto, ciLocation, admin, superAdmin) and every role in its doc, so the checks below need no special case.
 // `superAdmin` alone grants nothing here: an unexpanded { superAdmin: true } token is denied.
 // Street Sweepers v2: sweeperDistricts, sweeperRoutes, sweeperCleaners and sweeperAssignments are
 // readable by active Street Sweepers staff (claim `streetSweeper` AND an active officers doc whose
@@ -28,6 +28,7 @@ service cloud.firestore {
         || request.auth.token.get('inspector', false) == true
         || request.auth.token.get('streetSweeper', false) == true
         || request.auth.token.get('ccto', false) == true
+        || request.auth.token.get('ciLocation', false) == true
         || request.auth.token.get('admin', false) == true
       );
     }
@@ -64,6 +65,13 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // ci-location-verification: the append-only history of a vendor's pin (who moved it, the previous
+    // pin and verification). Server-only (setVerifiedLocation / updateVendor); no client, not even a
+    // Super Admin.
+    match /vendors/{vendorId}/locationHistory/{entryId} {
+      allow read, write: if false;
+    }
+
     match /officers/{uid} {
       allow read: if hasStaffClaim() && request.auth.uid == uid;
       allow write: if false;
@@ -74,6 +82,12 @@ service cloud.firestore {
     }
 
     match /scans/{scanId} {
+      allow read, write: if false;
+    }
+
+    // Inspection Reports log: the append-only investigation history of a report. Server-only
+    // (listScanReports / getScanReport / updateScanReport); no client, not even a Super Admin.
+    match /scans/{scanId}/investigationNotes/{noteId} {
       allow read, write: if false;
     }
 

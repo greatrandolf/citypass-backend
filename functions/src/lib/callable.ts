@@ -5,7 +5,7 @@ import * as logger from "firebase-functions/logger";
 import { REGION } from "./config.js";
 
 /** Per-function limits; an omitted one keeps the global default (`setup.ts`). */
-export type CallableLimits = Pick<CallableOptions, "maxInstances" | "concurrency" | "memory">;
+export type CallableLimits = Pick<CallableOptions, "maxInstances" | "concurrency" | "memory" | "timeoutSeconds">;
 
 export function callable<Req, Res>(
   name: string,

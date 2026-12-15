@@ -18,13 +18,19 @@ import { verifyQrToken, type QrKeyRing } from "../lib/qr-token.js";
 import { keyRing, QR_SIGNING_PRIVATE_KEY } from "../lib/secrets.js";
 import {
   toPassVendorSummary,
+  type OffSiteDoc,
   type OwnerStatus,
   type PassStatus,
+  type ReportLocation,
+  type ScanAction,
   type ScanMethod,
   type VendorDoc,
   type VerifyPassDto,
 } from "../lib/types.js";
+import { isLocationVerified } from "../lib/location-status.js";
+import { offSiteFinding } from "../lib/off-site.js";
 import { isPlainObject } from "../lib/validation.js";
+import { parseReportLocation } from "../scans/report-input.js";
 import { isVendorId } from "../lib/vendor-id.js";
 
 export type VerifyPassRequest = {
@@ -33,6 +39,8 @@ export type VerifyPassRequest = {
   printedId?: string;
   /** Details read from the printed card by on-device OCR. */
   printed?: PrintedCard;
+  /** Where the check was made (off-site-vending-report); a malformed one is ignored. */
+  scanLocation?: ReportLocation;
 };
 
 export type PassDecision = {
@@ -51,7 +59,19 @@ export type ParsedVerifyPass = {
   printedId: string | null;
   /** The validated card details when the request had `printed`, else null. */
   printed: PrintedCard | null;
+  /** The check's location, or null (absent or malformed: the check runs without it). */
+  scanLocation: ReportLocation | null;
 };
+
+/** The optional `scanLocation`; never rejects the check. */
+export function readScanLocation(value: unknown): ReportLocation | null {
+  if (value === undefined || value === null) return null;
+  try {
+    return parseReportLocation(value);
+  } catch {
+    return null;
+  }
+}
 
 export const PRINTED_ID_MESSAGE = "printedId must look like CEB-VND-YYYY-NNNN.";
 export const PRINTED_SHAPE_MESSAGE = "printed must be an object with a vendorId like CEB-VND-YYYY-NNNN.";
@@ -104,15 +124,16 @@ function parsePrinted(raw: unknown): PrintedCard {
  * before any scan doc is written.
  */
 export function parseVerifyPassRequest(data: unknown): ParsedVerifyPass {
-  if (!isPlainObject(data)) return { token: undefined, printedId: null, printed: null };
+  if (!isPlainObject(data)) return { token: undefined, printedId: null, printed: null, scanLocation: null };
+  const scanLocation = readScanLocation(data.scanLocation);
   const legacy =
     data.printedId === undefined || data.printedId === null ? null : parseVendorIdField(data.printedId, PRINTED_ID_MESSAGE);
   if (data.printed === undefined || data.printed === null) {
-    return { token: data.token, printedId: legacy, printed: null };
+    return { token: data.token, printedId: legacy, printed: null, scanLocation };
   }
   const printed = parsePrinted(data.printed);
   if (legacy !== null && legacy !== printed.vendorId) throw new HttpsError("invalid-argument", PRINTED_CONFLICT_MESSAGE);
-  return { token: data.token, printedId: printed.vendorId, printed };
+  return { token: data.token, printedId: printed.vendorId, printed, scanLocation };
 }
 
 /** The owner's pass status from the vendor doc alone: revoked → expired (Asia/Manila) → valid. */
@@ -165,6 +186,26 @@ export async function decidePass(
 }
 
 /**
+ * The `verifyPass` response for a decision (pure). Scanner-safe: the vendor is the summary only
+ * (never birth date, addresses, contact number, pin or verification), and the off-site finding
+ * without the designated point. `locationVerified` (ci-pending-status D3) is set only with a vendor.
+ */
+export function toVerifyPassDto(
+  decision: Pick<PassDecision, "status" | "vendor" | "ownerStatus" | "fieldChecks">,
+  context: { now: Date; scanId: string; printedId: string | null; offSite: OffSiteDoc | null },
+): VerifyPassDto {
+  const { now, scanId, printedId, offSite } = context;
+  const result: VerifyPassDto = { status: decision.status, checkedAt: now.toISOString(), scanId };
+  if (printedId) result.printedId = printedId;
+  if (decision.vendor) result.vendor = toPassVendorSummary(decision.vendor);
+  if (decision.ownerStatus) result.ownerStatus = decision.ownerStatus;
+  if (decision.fieldChecks) result.fieldChecks = decision.fieldChecks;
+  if (offSite) result.offSite = { distanceM: offSite.distanceM, limitM: offSite.limitM };
+  if (decision.vendor) result.locationVerified = isLocationVerified(decision.vendor);
+  return result;
+}
+
+/**
  * For the CityPass scanner app: officers or inspectors only. Every call writes a `scans/{autoId}`
  * audit doc (`method: "qr"`, `printedId` and `fieldChecks`, or null) and returns its ID as `scanId`.
  * Malformed printed data is rejected before any doc is written.
@@ -173,7 +214,7 @@ export const verifyPass = callable<VerifyPassRequest, VerifyPassDto>(
   "verifyPass",
   async (request) => {
     const caller = await requireStaff(request.auth, ["officer", "inspector"], loadOfficer);
-    const { token, printedId, printed } = parseVerifyPassRequest(request.data);
+    const { token, printedId, printed, scanLocation } = parseVerifyPassRequest(request.data);
     const now = new Date();
     const decision = await decidePass(
       token,
@@ -186,6 +227,7 @@ export const verifyPass = callable<VerifyPassRequest, VerifyPassDto>(
       printed ?? printedId,
     );
 
+    const offSite = offSiteFinding(decision.status, decision.vendor, scanLocation);
     const scan = await db().collection(COLLECTIONS.scans).add({
       tokenId: decision.tokenId,
       status: decision.status,
@@ -195,15 +237,21 @@ export const verifyPass = callable<VerifyPassRequest, VerifyPassDto>(
       fieldChecks: decision.fieldChecks ?? null,
       scannedBy: caller.uid,
       at: FieldValue.serverTimestamp(),
+      // Off-site (more than 300 m from the vendor's pin): logged as a report by the inspector who
+      // scanned. Other checks never store the inspector's location.
+      ...(offSite && scanLocation
+        ? {
+            action: "reported" satisfies ScanAction,
+            actionBy: caller.uid,
+            actionAt: FieldValue.serverTimestamp(),
+            reportLocation: scanLocation,
+            offSite,
+            investigation: { status: "new", updatedAt: FieldValue.serverTimestamp(), updatedBy: caller.uid },
+          }
+        : {}),
     });
 
-    const result: VerifyPassDto = { status: decision.status, checkedAt: now.toISOString(), scanId: scan.id };
-    if (printedId) result.printedId = printedId;
-    // Scanner-safe summary only: never birth date, addresses or contact number.
-    if (decision.vendor) result.vendor = toPassVendorSummary(decision.vendor);
-    if (decision.ownerStatus) result.ownerStatus = decision.ownerStatus;
-    if (decision.fieldChecks) result.fieldChecks = decision.fieldChecks;
-    return result;
+    return toVerifyPassDto(decision, { now, scanId: scan.id, printedId, offSite });
   },
   { secrets: [QR_SIGNING_PRIVATE_KEY] },
 );

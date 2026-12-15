@@ -8,13 +8,13 @@ portal lives in `../citypass-portal/`; the QR scanner app in `../citypass/`.
 
 | Path | What |
 | --- | --- |
-| `firebase.json` | Functions, Firestore (rules + indexes), Storage rules, Hosting (serves `../citypass-portal/dist`), emulator ports |
+| `firebase.json` | Functions, Firestore (rules + indexes), Storage rules, Hosting (serves `hosting/`, a git-ignored copy of `../citypass-portal/dist` made by the portal deploy scripts), emulator ports |
 | `storage-cors.json` | CORS rule for the production Storage bucket (see "Storage CORS") |
 | `firestore.rules`, `storage.rules`, `firestore.indexes.json` | Security rules and indexes |
 | `functions/src/index.ts` | Entry point; exports every function |
 | `functions/src/lib/` | `validation.ts` (form + import rules), `dates.ts` (Asia/Manila), `vendor-id.ts`, `auth.ts` (staff and account-manager guards), `roles.ts` (role vocabulary, `expandRoles`, claim mapping), `account-scope.ts` (Super Admin / Admin scope), `activation.ts` (activation tokens), `pin.ts` (PIN rules, scrypt, lockout), `password-policy.ts`, `qr-token.ts` (Ed25519 tokens), `secrets.ts`, `types.ts` |
 | `functions/src/vendors/` | `issueVendor`, `importVendors`, `setVendorPhoto`, `peekNextVendorId`, `regenerateVendorQr`, `verifyPass`, `lookupPass`, `getPublicPass` (public), shared transaction in `store.ts` |
-| `functions/src/scans/` | `recordScanAction` (scanner follow-ups) |
+| `functions/src/scans/` | `recordScanAction` (scanner follow-ups); Inspection Reports log: `listScanReports`, `getScanReport`, `getScanReportPhoto`, `updateScanReport` (parsers in `report-input.ts`, query/joins/DTOs in `report-store.ts`) |
 | `functions/src/officers/` | `getOfficerProfile` |
 | `functions/src/accounts/` | User Accounts: `listAccounts`, `createAccount`, `updateAccount`, `setAccountActive`, `regenerateActivation` (Super Admins and scoped Admins); `checkActivation`, `redeemActivationWeb`, `redeemActivationMobile`, `signInWithPin` (public); shared updates in `store.ts` |
 | `functions/scripts/` | `grant-officer.ts`, `migrate-admin-tiers.ts`, `qr-keygen.ts` |
@@ -57,8 +57,15 @@ portal lives in `../citypass-portal/`; the QR scanner app in `../citypass/`.
   follow-up fields are set once by `recordScanAction`. `reportPhotoPath` (`scan-reports/{scanId}/<requestId>.jpg`) is
   set only when a `reported` action was sent with the captured ID-card photo (scan-report-photo). It is the source of
   truth for which photo belongs to the report: always read the object it names, never build the path yourself.
+  Inspector reports log (inspector-reports-log): a `reported` action may also set `reportNote` (trimmed, ≤ 500
+  characters) and `reportLocation` (`{ lat, lng, accuracyM | null }`, 5 decimals), and always sets
+  `investigation: { status: 'new', updatedAt, updatedBy }`. Officers change `investigation` with `updateScanReport`.
+  Reports written before this feature have no `investigation` and read as `new`.
+- `scans/{scanId}/investigationNotes/{autoId}` — `{ by (uid), at, text, from, to }`: the append-only investigation
+  history of a report (one entry per `updateScanReport` call; `from`/`to` are null for a note-only entry). Server-only.
 
-Indexes: one composite index on `vendors (fullNameKey, associationCode)` for the duplicate check.
+Indexes: composite indexes on `vendors (fullNameKey, associationCode)` for the duplicate check and on
+`scans (action ASC, at DESC)` for `listScanReports` (wait for it to finish building after a deploy).
 Listing vendors ordered by `id` uses the automatic single-field index.
 
 ## Authorization
@@ -103,8 +110,8 @@ and remove the claims).
 
 - Firestore: active officers can read `vendors/*` and `associations/*` (and, when the doc has `roles`, it
   must still include `officer`); any staff role can read its own `officers/{uid}`.
-  **All client writes are denied**; `counters/*`, `scans/*`, `activationTokens/*` and `staffDevices/*`
-  have no client access (not even for admins).
+  **All client writes are denied**; `counters/*`, `scans/*` (and `scans/*/investigationNotes/*`),
+  `activationTokens/*` and `staffDevices/*` have no client access (not even for admins).
 - Storage: officers and inspectors can read `vendor-photos/**`; only officers upload `vendor-photos/{vendorId}/{file}`, only
   as `image/jpeg` or `image/png`, at most 2 MB. Deletes and every other path are denied.
 - Storage `scan-reports/{scanId}/<requestId>.jpg` (report photos, one object per `recordScanAction` call; the scan
@@ -140,7 +147,11 @@ fitting the result), `not-found`, `internal`.
 | `redeemActivationWeb` | anyone | `{ token, password }` | `{ email, roles }`; sets the password (10–128 chars, a letter and a digit, not the email or its local part). `invalid-argument` `fieldErrors.password`; `failed-precondition` `activation-invalid` |
 | `redeemActivationMobile` | anyone | `{ token, pin, deviceLabel? }` | `{ uid, deviceId, deviceSecret, customToken, name, email, roles }` (once). Revokes the account's other phones. `invalid-argument` `fieldErrors.pin`; `failed-precondition` `activation-invalid` |
 | `signInWithPin` | anyone holding the device secret | `{ deviceId, deviceSecret, pin }` | `{ customToken }`. `permission-denied` `{ reason: 'wrong-pin', attemptsLeft }`; `failed-precondition` `{ reason: 'device-locked' }` / `{ reason: 'device-not-enrolled' }`; `invalid-argument` |
-| `recordScanAction` | officer or inspector, own scans only | `{ scanId, action: 'inspected'\|'renewal-flagged'\|'reported', reportPhoto?: { contentType: 'image/jpeg', data: <base64> } }` | `{ scanId, action, actionAt, reportPhoto?: true }`; once per scan (`failed-precondition`), and the action must fit the status (`inspected`: valid; `renewal-flagged`: expired; `reported`: not-registered, tampered, mismatch, revoked, id-mismatch). `reportPhoto` (scan-report-photo) is only allowed with `reported` and must have that exact shape (`invalid-argument` otherwise). Order: ownership and status are checked first; then the photo must be strict padded base64 of 1 byte to 2 MB starting with the JPEG magic `FF D8 FF` (`failed-precondition`, `details.reason: 'report-photo-invalid'`, nothing written); it is written to this call's own object `scan-reports/{scanId}/<requestId>.jpg` (a random UUID per call, so concurrent reports never overwrite each other), then the transaction re-checks and sets the action plus `reportPhotoPath` to that object. If the transaction fails (e.g. a concurrent report won: `failed-precondition`), the call deletes its unlinked object (best effort) before returning the error, so no orphan is left. A failed write (`unavailable`) leaves the scan unreported so the app can retry. Photos are not cleaned up automatically (retention is a follow-up). |
+| `recordScanAction` | officer or inspector, own scans only | `{ scanId, action: 'inspected'\|'renewal-flagged'\|'reported', reportPhoto?: { contentType: 'image/jpeg', data: <base64> } }` | `{ scanId, action, actionAt, reportPhoto?: true }`; once per scan (`failed-precondition`), and the action must fit the status (`inspected`: valid; `renewal-flagged`: expired; `reported`: not-registered, tampered, mismatch, revoked, id-mismatch). `reportPhoto` (scan-report-photo) is only allowed with `reported` and must have that exact shape (`invalid-argument` otherwise). Order: ownership and status are checked first; then the photo must be strict padded base64 of 1 byte to 2 MB starting with the JPEG magic `FF D8 FF` (`failed-precondition`, `details.reason: 'report-photo-invalid'`, nothing written); it is written to this call's own object `scan-reports/{scanId}/<requestId>.jpg` (a random UUID per call, so concurrent reports never overwrite each other), then the transaction re-checks and sets the action plus `reportPhotoPath` to that object. If the transaction fails (e.g. a concurrent report won: `failed-precondition`), the call deletes its unlinked object (best effort) before returning the error, so no orphan is left. A failed write (`unavailable`) leaves the scan unreported so the app can retry. Photos are not cleaned up automatically (retention is a follow-up). inspector-reports-log: optional `reportNote` (string, trimmed, ≤ 500; blank = none) and `reportLocation` (`{ lat: -90..90, lng: -180..180, accuracyM: 0..5000 \| null }`), only with `reported` (`invalid-argument` otherwise, validated before anything is read). The response adds `note: true` / `location: true` when stored. Requests without them behave as before. |
+| `listScanReports` | officer | `{ from: 'YYYY-MM-DD', to: 'YYYY-MM-DD' }` (Asia/Manila dates, both included; at most 31 days; `from <= to`) | `{ reports: ScanReportSummaryDto[], truncated }`: every `reported` scan whose scan time (`at`) is in range, newest first, at most 500 (`truncated: true` beyond). Joins `officers/{uid}.name` and `vendors/{tokenId}.fullName`. Never returns private vendor fields, Storage paths or photo bytes. |
+| `getScanReport` | officer | `{ scanId }` | `ScanReportDetailDto`: summary + method, note, location, field checks, vendor summary (id, name, association, business type, expiry, status), investigation and up to 100 notes (newest first). `not-found` for a missing or unreported scan. |
+| `getScanReportPhoto` | officer | `{ scanId, variant: 'thumb'\|'full' }` | `{ photo: <data:image/jpeg;base64,…> \| null }`: the linked report photo re-encoded with `sharp` (upright, ≤ 240 px thumb or ≤ 1600 px full, no metadata). Never a Storage URL. Every `full` view logs `scan report photo viewed` with only `{ scanId, uid }`. `not-found` for an unreported scan; `unavailable` when the object cannot be read. |
+| `updateScanReport` | officer | `{ scanId, status?: 'new'\|'investigating'\|'resolved', note?: string }` | `ScanReportDetailDto`. Transitions: new → investigating \| resolved, investigating → resolved, resolved → investigating; resolving needs a note (≤ 1000). The same status (or none) with a note appends a note-only entry; without a note it is `invalid-argument`. Each call appends one `investigationNotes` entry in the same transaction. |
 
 `VendorDto` matches the app's `Vendor` type except it has `photoPath` (resolve it with
 `getDownloadURL`) instead of `photoUri`. `issuedAt` is an ISO string. `verifyPass` returns only the
@@ -167,6 +178,16 @@ concurrent calls serialize and never receive the same ID. Imports run 100 rows p
 
 Photo flow: `issueVendor` → upload to `vendor-photos/{vendorId}/<file>` → `setVendorPhoto`
 (checks the vendor and the Storage object exist).
+
+### Report photos: access and retention (inspector-reports-log)
+
+- Officers see report photos only through `getScanReportPhoto` (role-checked, re-encoded, data URI). The portal
+  never uses `getDownloadURL` for `scan-reports/**` (download tokens are bearer links that never expire), and
+  `storage.rules` keep `scan-reports/**` client-write-denied with admin-claim read (console and backups).
+- Retention (RA 10173, Data Privacy Act): **no automatic deletion yet**. Proposed policy, pending the City DPO's
+  confirmation: delete a report photo 180 days after its report is Resolved; keep the photos of unresolved
+  reports. A follow-up scheduled function will implement it. On the Verifier, a queued report photo stays in the
+  app cache for at most 24 hours and is deleted on success, final rejection or expiry.
 
 ## User accounts and activation
 
@@ -438,8 +459,8 @@ The portal prints an ID card by downloading the vendor photo with `fetch` and em
 
 | Origin | What |
 | --- | --- |
-| `https://cebucitypass.com` | Production domain (primary, Firebase Hosting) |
-| `https://www.cebucitypass.com` | Redirects to the apex; listed so a page loaded before the redirect can still print |
+| `https://cebu.citypass.ph` | Production domain (primary, Firebase Hosting) |
+| `https://citypass-staging.web.app`, `https://citypass-staging.firebaseapp.com` | Staging portal (project `citypass-staging`) |
 | `https://citypass-29c3b.web.app`, `https://citypass-29c3b.firebaseapp.com` | Default Firebase Hosting domains (fallback) |
 | `https://citypass-portal.expo.app` | Former EAS Hosting deploy, kept live as a fallback until retired |
 | `http://localhost:8081`, `http://localhost:8091` | Local web dev servers |
@@ -453,9 +474,9 @@ gcloud storage buckets update gs://citypass-29c3b.firebasestorage.app --cors-fil
 gcloud storage buckets describe gs://citypass-29c3b.firebasestorage.app --format="default(cors_config)"  # verify
 ```
 
-## Hosting (the portal at cebucitypass.com)
+## Hosting (the portal at cebu.citypass.ph)
 
-The `hosting` block in `firebase.json` serves the portal's web export (`../citypass-portal/dist`) on
+The `hosting` block in `firebase.json` serves `hosting/`: a git-ignored copy of the portal's web export (`../citypass-portal/dist`) that the deploy scripts make, because Firebase CLI 15+ refuses a public folder outside this project. It is served on
 the default site `citypass-29c3b`: an SPA rewrite to `/index.html` for every path except `/_expo/**`
 and `/assets/**` (a missing hashed file returns 404 instead of HTML), `Cache-Control: public,
 max-age=31536000, immutable` on those hashed folders, `no-cache` on everything else (so `index.html`
@@ -465,4 +486,21 @@ is revalidated on every load), and `X-Content-Type-Options`, `Referrer-Policy` a
 `firebase deploy --only hosting` and never touches Functions, Firestore or Storage.
 
 `npm run serve` also starts the Hosting emulator on port 5002, serving whatever is in
-`../citypass-portal/dist` (run `npx expo export -p web` there first).
+`hosting/` (copy `../citypass-portal/dist` there after `npx expo export -p web`).
+
+## Staging and production projects
+
+`.firebaserc` defines two aliases: `staging` → `citypass-staging` and `prod` → `citypass-29c3b`. `default` stays `citypass-29c3b`.
+
+From `functions/`:
+
+- `npm run deploy:staging`: functions, Firestore rules and indexes, Storage rules → `citypass-staging`.
+- `npm run deploy:prod`: the same → `citypass-29c3b`.
+- `npm run logs:staging` / `npm run logs:prod`.
+
+**One-time staging setup:**
+
+- **QR signing key:** staging needs its own Ed25519 key, never the production one. Generate it with `openssl` as described under "Keys" above, then run `npx firebase functions:secrets:set QR_SIGNING_PRIVATE_KEY --project staging < qr.private.pem` and delete the local file.
+- **Storage CORS:** apply it with `gsutil cors set storage-cors.json gs://citypass-staging.firebasestorage.app`.
+- **First Super Admin:** create it with the `grant-officer` script against staging.
+- **Custom-token signing:** mobile activation and PIN sign-in mint custom tokens, so the functions' service account must be allowed to sign as itself. Without it they fail with `iam.serviceAccounts.signBlob denied`. Run `gcloud iam service-accounts add-iam-policy-binding <PROJECT_NUMBER>-compute@developer.gserviceaccount.com --project citypass-staging --member="serviceAccount:<PROJECT_NUMBER>-compute@developer.gserviceaccount.com" --role="roles/iam.serviceAccountTokenCreator"`. Production has it; staging got it on 2026-12-13.

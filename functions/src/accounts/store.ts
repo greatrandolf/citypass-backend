@@ -11,7 +11,13 @@ import {
 } from "../lib/activation.js";
 import { ACTIVATION_TTL_MS, COLLECTIONS } from "../lib/config.js";
 import { db } from "../lib/firebase.js";
-import { TIER_ROLES, type AccountRole, type Claims } from "../lib/roles.js";
+import {
+  NO_APP_ROLE_MESSAGE,
+  NO_APP_ROLE_REASON,
+  TIER_ROLES,
+  type AccountRole,
+  type Claims,
+} from "../lib/roles.js";
 import type {
   AccountActivation,
   AccountDoc,
@@ -28,6 +34,11 @@ export const deviceRef = (id: string) => db().collection(COLLECTIONS.staffDevice
 /** One error for unknown, used, revoked and expired tokens; `details.reason` is the only hint. */
 export function activationInvalid(): HttpsError {
   return new HttpsError("failed-precondition", ACTIVATION_INVALID_MESSAGE, { reason: ACTIVATION_INVALID_REASON });
+}
+
+/** An account without an app role on the app channel (ci-location-role D4). */
+export function noAppRole(): HttpsError {
+  return new HttpsError("failed-precondition", NO_APP_ROLE_MESSAGE, { reason: NO_APP_ROLE_REASON });
 }
 
 /**
@@ -136,6 +147,43 @@ export async function readRedeemableActivation(tx: Transaction, token: string, n
   const account = accountSnap.exists ? (accountSnap.data() as AccountDoc) : null;
   if (activationState(tokenDoc, account, hash, now) !== "ok" || !account) throw activationInvalid();
   return { hash, uid: tokenDoc.uid, account };
+}
+
+/** Shown when an account has no Firebase Auth user to sign in as. */
+export const SIGN_IN_USER_MISSING = "This account can't sign in yet. Ask an administrator to check it in Accounts.";
+
+/**
+ * A custom token for `uid`, only when its Firebase Auth user exists. `createCustomToken` alone
+ * succeeds for any uid, and signing in with it would then create a bare user with no role claims
+ * (the app then says "not authorized" after the activation was already used).
+ */
+export async function signInTokenFor(uid: string): Promise<string> {
+  try {
+    await getAuth().getUser(uid);
+  } catch (error) {
+    if ((error as { code?: string }).code === "auth/user-not-found") {
+      throw new HttpsError("failed-precondition", SIGN_IN_USER_MISSING, { reason: "auth-user-missing" });
+    }
+    throw error;
+  }
+  return getAuth().createCustomToken(uid);
+}
+
+/**
+ * The account an activation token is for (outside a transaction, nothing written), so a sign-in
+ * token can be created before the activation is consumed and the app-role check can run before it.
+ * Unknown, used, revoked and expired tokens fail with the single `activation-invalid` error; the
+ * transaction checks the token again.
+ */
+export async function peekActivation(token: string, now: Date): Promise<{ uid: string; account: AccountDoc }> {
+  const hash = hashToken(token);
+  const snap = await tokenRef(hash).get();
+  const doc = snap.exists ? (snap.data() as ActivationTokenDoc) : null;
+  if (!doc) throw activationInvalid();
+  const accountSnap = await accountRef(doc.uid).get();
+  const account = accountSnap.exists ? (accountSnap.data() as AccountDoc) : null;
+  if (!account || activationState(doc, account, hash, now) !== "ok") throw activationInvalid();
+  return { uid: doc.uid, account };
 }
 
 /** Writes the redemption: token used (single use) and the account's activation cleared. */

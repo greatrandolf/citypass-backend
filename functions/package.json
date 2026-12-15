@@ -10,7 +10,7 @@
     "build:watch": "tsc --watch",
     "lint": "tsc --noEmit && tsc -p tsconfig.dev.json",
     "test": "vitest run",
-    "test:emulator": "npm run build && npm run qr:keygen -- --if-missing && TMPDIR=$(mktemp -d) CITYPASS_TEST_FUNCTIONS_HOST=127.0.0.1:15001 firebase emulators:exec --config ../firebase.test.json --project demo-citypass --only auth,firestore,storage,functions \"npx vitest run --config vitest.emulator.config.ts\"",
+    "test:emulator": "npm run build && npm run qr:keygen -- --if-missing && TMPDIR=$(mktemp -d) CITYPASS_REVERSE_GEOCODE=fake CITYPASS_TEST_FUNCTIONS_HOST=127.0.0.1:15001 firebase emulators:exec --config ../firebase.test.json --project demo-citypass --only auth,firestore,storage,functions \"npx vitest run --config vitest.emulator.config.ts\"",
     "qr:keygen": "tsx scripts/qr-keygen.ts",
     "grant-officer": "tsx scripts/grant-officer.ts",
     "migrate-admin-tiers": "tsx scripts/migrate-admin-tiers.ts",
@@ -19,6 +19,10 @@
     "serve": "npm run build && npm run qr:keygen -- --if-missing && firebase emulators:start",
     "shell": "npm run build && firebase functions:shell",
     "deploy": "firebase deploy --only functions",
+    "deploy:staging": "firebase deploy --only functions,firestore:rules,firestore:indexes,storage --project staging",
+    "deploy:prod": "firebase deploy --only functions,firestore:rules,firestore:indexes,storage --project prod",
+    "logs:staging": "firebase functions:log --project staging",
+    "logs:prod": "firebase functions:log --project prod",
     "logs": "firebase functions:log"
   },
   "dependencies": {

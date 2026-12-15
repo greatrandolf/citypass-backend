@@ -7,6 +7,14 @@
         { "fieldPath": "fullNameKey", "order": "ASCENDING" },
         { "fieldPath": "associationCode", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "scans",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "action", "order": "ASCENDING" },
+        { "fieldPath": "at", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

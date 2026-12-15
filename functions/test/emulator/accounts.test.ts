@@ -519,3 +519,104 @@ describe("UA12 limited roles", () => {
     }
   });
 });
+
+describe("ci-location-role: the ciLocation role and the app channel", () => {
+  const NO_APP_ROLE =
+    "This account can't use the CityPass app. Ask your administrator for the Inspector or Credit Investigation Location role.";
+
+  it("AC4: createAccount stores ciLocation in the doc and the claims; removing it clears the claim and revokes tokens", async () => {
+    const created = await create(["ciLocation"]);
+    const uid = created.account.uid;
+    expect(created.account.roles).toEqual(["ciLocation"]);
+    expect((await adminDb().doc(`officers/${uid}`).get()).data()?.roles).toEqual(["ciLocation"]);
+    expect((await adminAuth().getUser(uid)).customClaims).toEqual({ ciLocation: true });
+    const before = validAfter(await adminAuth().getUser(uid));
+    await new Promise((r) => setTimeout(r, 1100));
+    await admin.call("updateAccount", { uid, roles: ["inspector"] });
+    const user = await adminAuth().getUser(uid);
+    expect(user.customClaims).toEqual({ inspector: true });
+    expect(validAfter(user)).toBeGreaterThan(before);
+  });
+
+  it("AC7: checkActivation refuses an officer-only account only on the mobile channel", async () => {
+    const officerOnly = await create(["officer"]);
+    const token = officerOnly.activation.token;
+    await expect(anon.call<{ roles: string[] }>("checkActivation", { token })).resolves.toMatchObject({ roles: ["officer"] });
+    await expect(anon.call<{ roles: string[] }>("checkActivation", { token, channel: "web" })).resolves.toMatchObject({
+      roles: ["officer"],
+    });
+    expect(await failure(anon.call("checkActivation", { token, channel: "mobile" }))).toMatchObject({
+      code: "failed-precondition",
+      message: NO_APP_ROLE,
+      details: { reason: "no-app-role" },
+    });
+    const ci = await create(["ciLocation"]);
+    await expect(anon.call<{ roles: string[] }>("checkActivation", { token: ci.activation.token, channel: "mobile" })).resolves.toMatchObject({
+      roles: ["ciLocation"],
+    });
+    for (const channel of ["web", "mobile"]) {
+      expect(await failure(anon.call("checkActivation", { token: randomToken(), channel }))).toMatchObject({
+        details: { reason: "activation-invalid" },
+      });
+    }
+    expect(await errorCode(anon.call("checkActivation", { token, channel: "x" }))).toBe("invalid-argument");
+  });
+
+  it("AC8: redeemActivationMobile refuses an officer-only account; nothing written; the link still sets a web password", async () => {
+    const created = await create(["officer"]);
+    const uid = created.account.uid;
+    const token = created.activation.token;
+    // An older phone of this account (synthetic) must not be revoked.
+    await adminDb().doc("staffDevices/ac8olddevice").set({ uid, status: "active", label: "Old", secretHash: "x", pinHash: "scrypt$x" });
+    expect(await failure(anon.call("redeemActivationMobile", { token, pin: PIN }))).toMatchObject({
+      code: "failed-precondition",
+      details: { reason: "no-app-role" },
+    });
+    const devices = await adminDb().collection("staffDevices").where("uid", "==", uid).get();
+    expect(devices.docs.map((d) => [d.id, d.data().status])).toEqual([["ac8olddevice", "active"]]);
+    expect((await adminDb().doc(`activationTokens/${sha256(token)}`).get()).data()?.usedAt).toBeNull();
+    await expect(anon.call("redeemActivationWeb", { token, password: newPassword() })).resolves.toMatchObject({ roles: ["officer"] });
+    await adminDb().doc("staffDevices/ac8olddevice").delete();
+
+    const { mobile } = await enroll(["ciLocation"]);
+    expect(mobile.roles).toEqual(["ciLocation"]);
+  });
+
+  it("AC9: after the app role is removed a correct PIN is no-app-role; wrong PINs still count; regranting signs in", async () => {
+    const { created, mobile } = await enroll(["inspector"]);
+    const uid = created.account.uid;
+    const creds = { deviceId: mobile.deviceId, deviceSecret: mobile.deviceSecret };
+    const ref = adminDb().doc(`staffDevices/${mobile.deviceId}`);
+    await admin.call("updateAccount", { uid, roles: ["officer"] });
+    await failure(anon.call("signInWithPin", { ...creds, pin: "135790" }));
+    expect(await failure(anon.call("signInWithPin", { ...creds, pin: PIN }))).toMatchObject({
+      code: "failed-precondition",
+      message: NO_APP_ROLE,
+      details: { reason: "no-app-role" },
+    });
+    expect((await ref.get()).data()).toMatchObject({ failedAttempts: 0, status: "active", lastSignInAt: null });
+    const wrong = await failure(anon.call("signInWithPin", { ...creds, pin: "135790" }));
+    expect(wrong).toMatchObject({ code: "permission-denied", details: { reason: "wrong-pin" } });
+    expect((await ref.get()).data()?.failedAttempts).toBe(1);
+
+    await admin.call("updateAccount", { uid, roles: ["officer", "ciLocation"] });
+    const { customToken } = await anon.call<{ customToken: string }>("signInWithPin", { ...creds, pin: PIN });
+    const signedIn = await clientWith({ kind: "custom-token", token: customToken });
+    clients.push(signedIn);
+    expect(signedIn.auth.currentUser?.uid).toBe(uid);
+  });
+
+  it("AC10: regenerateActivation still works for officer-only; for admin-only the link sets a web password", async () => {
+    const officerOnly = await create(["officer"]);
+    const regen = await admin.call<WithActivation>("regenerateActivation", { uid: officerOnly.account.uid });
+    expect(regen.activation.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const adminAccount = await create(["admin", "officer"]);
+    const regenAdmin = await admin.call<WithActivation>("regenerateActivation", { uid: adminAccount.account.uid });
+    const password = newPassword();
+    const result = await anon.call<{ email: string }>("redeemActivationWeb", { token: regenAdmin.activation.token, password });
+    const user = await clientWith({ kind: "password", email: result.email, password });
+    clients.push(user);
+    expect(user.auth.currentUser?.uid).toBe(adminAccount.account.uid);
+  });
+});

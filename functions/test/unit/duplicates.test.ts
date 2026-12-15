@@ -29,6 +29,12 @@ describe("findDuplicate", () => {
     });
   });
 
+  it("does not match a same-name row with a different business type (stored or earlier row)", () => {
+    const stored = [{ ...fields("TEST VENDOR A"), businessType: "Fish", id: "CEB-VND-2026-0001" }];
+    const earlier = [{ index: 0, row: { ...fields("TEST VENDOR A"), businessType: "Fish" } }];
+    expect(findDuplicate({ ...fields("TEST VENDOR A"), businessType: "Dry goods" }, stored, earlier)).toBeNull();
+  });
+
   it("falls back to an earlier row in the same call", () => {
     const earlier = [
       { index: 0, row: fields("TEST VENDOR B") },

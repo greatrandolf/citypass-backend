@@ -9,6 +9,8 @@ export default defineConfig({
   test: {
     include: ["test/unit/**/*.test.ts", "test/emulator/**/*.test.ts"],
     environment: "node",
+    // Addendum B8: the address lookup is off in the test process (tests inject a fake geocoder).
+    env: { CITYPASS_REVERSE_GEOCODE: "off" },
     fileParallelism: false,
     testTimeout: 30_000,
     hookTimeout: 60_000,

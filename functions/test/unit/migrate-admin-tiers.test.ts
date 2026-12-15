@@ -29,6 +29,14 @@ describe("migrate-admin-tiers planFor", () => {
     expect(planFor("s2", { active: true, roles: [...ACCOUNT_ROLES], adminGrantedBy: "migration" })).toBeNull();
   });
 
+  it("AC2 (ci-location-role): a Super Admin lacking only ciLocation is re-expanded", () => {
+    const before = ACCOUNT_ROLES.filter((r) => r !== "ciLocation");
+    expect(planFor("s3", { active: true, roles: before, adminGrantedBy: "migration" })).toMatchObject({
+      pass: "re-expand",
+      planned: [...ACCOUNT_ROLES],
+    });
+  });
+
   it("ignores module-only and legacy no-roles docs", () => {
     expect(planFor("o", { active: true, roles: ["officer"] })).toBeNull();
     expect(planFor("legacy", { active: true })).toBeNull();

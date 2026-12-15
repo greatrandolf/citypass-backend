@@ -11,7 +11,7 @@
  * `adminGrantedBy: 'cli'`; the CLI warns when an Admin ends up with no module role.
  *
  *   npm run grant-officer -- --email someone@example.com [--name "..."] [--desk "..."] [--printer "..."]
- *                            [--role officer|inspector|admin|superAdmin] [--project <id>] [--live]
+ *                            [--role officer|inspector|ciLocation|admin|superAdmin] [--project <id>] [--live]
  *
  * Emulators: set FIRESTORE_EMULATOR_HOST and FIREBASE_AUTH_EMULATOR_HOST (both required together).
  * Live project: uses Application Default Credentials and requires --live.
@@ -23,7 +23,7 @@ import { expandRoles, moduleRolesOf, normalizeRoles, TIER_ROLES } from "../src/l
 import { parseArgs, stringArg } from "./lib/args";
 import { resolveProjectId, usingEmulators } from "./lib/project";
 
-const ROLES = ["officer", "inspector", "admin", "superAdmin"] as const;
+const ROLES = ["officer", "inspector", "ciLocation", "admin", "superAdmin"] as const;
 type Role = (typeof ROLES)[number];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 

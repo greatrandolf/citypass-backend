@@ -15,3 +15,7 @@ functions/.secret.local
 # Local emulator data (accounts, vendors) — never commit
 .emulator-data/
 .emulator-rescue-*/
+
+# Copy of ../citypass-portal/dist made by the portal deploy scripts (Firebase Hosting public dir)
+/hosting/
+.emulator-data-rescue/

@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allowPastExpiry } from "../../src/lib/config.js";
 import { addYears, daysFrom, importExpiryDate, manilaDate, parseIsoDate } from "../../src/lib/dates.js";
 import {
+  ASSOCIATION_CODE,
   describeErrors,
+  isAssociationCode,
+  issueLocationError,
   IMPORT_WARNINGS as W,
+  DUPLICATE_FIELDS,
   isDuplicateOf,
   isValidPhMobile,
   normalizeKey,
@@ -107,7 +111,7 @@ describe("validateVendorFields", () => {
     expect(fields.fullName).toBe("");
     expect(fields.associationCode).toBe("");
     expect(fields.contactNumber).toBe("");
-    expect(Object.keys(fields)).toHaveLength(15);
+    expect(Object.keys(fields)).toHaveLength(16);
     expect(readVendorFields({ emergencyContactNumber: 5 }).emergencyContactNumber).toBe("");
   });
 });
@@ -212,13 +216,58 @@ describe("prepareImportRow (AI2)", () => {
 });
 
 describe("isDuplicateOf", () => {
-  const a = { fullNameKey: "testa vendora", associationCode: "TVA", birthDate: "1990-02-03" };
-  it("matches name + association, and birth date only when both have one", () => {
+  // Synthetic test data only.
+  const a = {
+    fullNameKey: "sarona, testa tienga",
+    associationCode: "TVA",
+    businessType: "Dry goods",
+    businessAddress: "Test Market Stall 1",
+    contactNumber: "09170000001",
+    sex: "F",
+    birthDate: "1990-02-03",
+    civilStatus: "Single",
+    birthPlace: null,
+    residentialAddress: "Test Street",
+    registeredBarangay: null,
+    emergencyContactName: "Test Contact",
+    emergencyContactAddress: null,
+    emergencyContactNumber: null,
+  };
+  it("is a duplicate only when every detail is the same", () => {
     expect(isDuplicateOf(a, { ...a })).toBe(true);
-    expect(isDuplicateOf(a, { ...a, birthDate: null })).toBe(true);
-    expect(isDuplicateOf(a, { ...a, birthDate: "1991-01-01" })).toBe(false);
-    expect(isDuplicateOf(a, { ...a, associationCode: "OTHER" })).toBe(false);
-    expect(isDuplicateOf(a, { ...a, fullNameKey: "someone else" })).toBe(false);
+  });
+  it("ignores case, extra spaces, and null vs missing vs blank", () => {
+    expect(isDuplicateOf(a, { ...a, businessType: "  DRY   goods ", birthPlace: "", registeredBarangay: undefined })).toBe(true);
+  });
+  it("same name and association but a different business type is a different vendor", () => {
+    expect(isDuplicateOf(a, { ...a, businessType: "Fish" })).toBe(false);
+  });
+  it.each([
+    ["associationCode", "OTHER"],
+    ["fullNameKey", "someone else"],
+    ["businessAddress", "Test Market Stall 2"],
+    ["contactNumber", "09170000002"],
+    ["sex", "M"],
+    ["birthDate", "1991-01-01"],
+    ["civilStatus", "Married"],
+    ["birthPlace", "Test City"],
+    ["residentialAddress", "Other Street"],
+    ["registeredBarangay", "Test Barangay"],
+    ["emergencyContactName", "Other Contact"],
+    ["emergencyContactAddress", "Test Lane"],
+    ["emergencyContactNumber", "09180000000"],
+  ])("a different %s is a different vendor", (field, value) => {
+    expect(isDuplicateOf(a, { ...a, [field]: value })).toBe(false);
+  });
+  it("blank vs filled is different (birth date missing on one side)", () => {
+    expect(isDuplicateOf(a, { ...a, birthDate: null })).toBe(false);
+  });
+  it("compares every vendor detail except the expiry date", () => {
+    expect([...DUPLICATE_FIELDS]).toEqual([
+      "fullNameKey", "associationCode", "businessType", "businessAddress", "contactNumber", "sex", "birthDate",
+      "civilStatus", "birthPlace", "residentialAddress", "registeredBarangay", "emergencyContactName",
+      "emergencyContactAddress", "emergencyContactNumber",
+    ]);
   });
 });
 
@@ -283,5 +332,58 @@ describe("past expiry (emulator-only testing aid)", () => {
     expect(validateVendorFields({ ...valid, expiryDate: "2026-11-24" }, today)).toEqual({});
     vi.stubEnv("FUNCTIONS_EMULATOR", "");
     expect(validateVendorFields({ ...valid, expiryDate: "2026-11-24" }, today).expiryDate).toBe(M.expiryFuture);
+  });
+});
+
+/** Same vectors as the portal's `association-sheet.test.ts` (code rule must not drift). */
+describe("association codes (dashes, max 20)", () => {
+  const ACCEPTED = ["SAVE-A", "CCSACTA-VA", "FFVA", "NAMASAJO", "A", "A1", "A-B-C", "12345678901234567890"];
+  const REJECTED = ["-AB", "AB-", "A--B", "SAVE A", "123456789012345678901", "", "-", "AB_C", "save-a"];
+
+  it.each(ACCEPTED)("accepts %s", (code) => {
+    expect(isAssociationCode(code)).toBe(true);
+    expect(ASSOCIATION_CODE.test(code)).toBe(true);
+  });
+
+  it.each(REJECTED)("rejects %j", (code) => {
+    expect(isAssociationCode(code)).toBe(false);
+  });
+
+  it("issueVendor/updateVendor rules: save-a is valid and stored as SAVE-A; SAVE--A and -SAVE are not (AC6)", () => {
+    expect(validateVendorFields({ ...valid, associationCode: "save-a" }, today)).toEqual({});
+    expect(prepareVendor({ ...valid, associationCode: " save-a " }).associationCode).toBe("SAVE-A");
+    for (const code of ["SAVE--A", "-SAVE", "SAVE-", "(SAVE-A)"]) {
+      expect(validateVendorFields({ ...valid, associationCode: code }, today)).toEqual({
+        associationCode: M.associationRequired,
+      });
+    }
+  });
+
+  it("import rows accept a dashed code and reject a double dash", () => {
+    const ok = prepareImportRow({ ...valid, associationCode: "ccsacta-va" }, today);
+    expect(ok.ok && ok.vendor.associationCode).toBe("CCSACTA-VA");
+    expect(prepareImportRow({ ...valid, associationCode: "A--B" }, today).ok).toBe(false);
+  });
+});
+
+/** ci-location-live-view AC5 [U]: `issueVendor` refuses any non-blank pin. */
+describe("issueLocationError (AC5)", () => {
+  it.each([["missing", {}], ["null", { businessLocation: null }], ["empty", { businessLocation: "" }], ["blank", { businessLocation: "   " }]])(
+    "accepts %s",
+    (_label, data) => {
+      expect(issueLocationError(data)).toEqual({});
+    },
+  );
+
+  it.each([["a valid pin", "10.2934,123.9012"], ["garbage", "garbage"], ["a number", 123], ["an object", {}]])(
+    "refuses %s",
+    (_label, businessLocation) => {
+      expect(issueLocationError({ businessLocation })).toEqual({ businessLocation: "The pin is set with CI Location in the app" });
+    },
+  );
+
+  it("uses the documented messages", () => {
+    expect(M.businessAddressLocked).toBe("The business address can't be changed after the vendor is registered");
+    expect(M.businessLocationLocked).toBe("The pin is set with CI Location in the app");
   });
 });

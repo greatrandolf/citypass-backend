@@ -1,4 +1,3 @@
-import { getAuth } from "firebase-admin/auth";
 import { Timestamp } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 import { callable } from "../lib/callable.js";
@@ -12,9 +11,10 @@ import {
   validatePin,
   verifyPin,
 } from "../lib/pin.js";
+import { hasAppRole, normalizeRoles } from "../lib/roles.js";
 import type { AccountDoc, SignInWithPinDto, StaffDeviceDoc } from "../lib/types.js";
 import { isPlainObject } from "../lib/validation.js";
-import { accountRef, deviceRef } from "./store.js";
+import { accountRef, deviceRef, noAppRole, signInTokenFor } from "./store.js";
 
 export type SignInWithPinRequest = { deviceId: string; deviceSecret: string; pin: string };
 
@@ -36,13 +36,23 @@ function parseRequest(data: unknown): SignInWithPinRequest {
   return { deviceId: data.deviceId, deviceSecret: data.deviceSecret, pin: data.pin };
 }
 
-type Outcome = { kind: "ok"; uid: string } | { kind: "not-enrolled" } | { kind: "locked" } | { kind: "wrong"; left: number };
+type Outcome =
+  | { kind: "ok"; uid: string }
+  | { kind: "not-enrolled" }
+  | { kind: "locked" }
+  | { kind: "wrong"; left: number }
+  | { kind: "no-app-role" };
 
 /**
  * Daily Verifier sign-in with the device secret + PIN (no sign-in needed). The attempt counter is
  * updated in a transaction; the 5th consecutive wrong PIN locks the phone until an admin
  * regenerates the activation. Unknown/revoked devices, a bad secret or an inactive account are all
  * `device-not-enrolled` and never change a counter.
+ *
+ * A correct PIN for an account that no longer holds an app role (ci-location-role Q6) resets the
+ * counter but issues no token: `failed-precondition` `no-app-role`. `lastSignInAt` is not set and the
+ * device stays enrolled, so the phone signs in again once a role is granted back. A legacy doc
+ * without `roles` counts as having no app role.
  */
 export const signInWithPin = callable<SignInWithPinRequest, SignInWithPinDto>("signInWithPin", async (request) => {
   const input = parseRequest(request.data);
@@ -62,6 +72,10 @@ export const signInWithPin = callable<SignInWithPinRequest, SignInWithPinDto>("s
     // A weak PIN (e.g. 000000) can never have been enrolled, so it only counts as wrong.
     const ok = validatePin(input.pin) === null && (await verifyPin(input.pin, device.pinHash));
     if (ok) {
+      if (!hasAppRole(normalizeRoles(account.roles))) {
+        tx.update(ref, { failedAttempts: 0 });
+        return { kind: "no-app-role" };
+      }
       tx.update(ref, { failedAttempts: 0, lastSignInAt: Timestamp.fromDate(now) });
       return { kind: "ok", uid: device.uid };
     }
@@ -72,12 +86,14 @@ export const signInWithPin = callable<SignInWithPinRequest, SignInWithPinDto>("s
 
   switch (outcome.kind) {
     case "ok":
-      return { customToken: await getAuth().createCustomToken(outcome.uid) };
+      return { customToken: await signInTokenFor(outcome.uid) };
     case "wrong":
       throw new HttpsError("permission-denied", "Incorrect PIN.", { reason: "wrong-pin", attemptsLeft: outcome.left });
     case "locked":
       throw new HttpsError("failed-precondition", LOCKED, { reason: "device-locked" });
     case "not-enrolled":
       throw new HttpsError("failed-precondition", NOT_ENROLLED, { reason: "device-not-enrolled" });
+    case "no-app-role":
+      throw noAppRole();
   }
 });

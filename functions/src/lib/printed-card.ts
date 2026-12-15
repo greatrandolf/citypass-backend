@@ -395,24 +395,224 @@ function readStatuses(card: PrintedCard, record: CardRecord): Record<TextField, 
 }
 
 /**
+ * What the portal prints for a vendor with no business type (`ID_CARD_BUSINESS_PLACEHOLDER`,
+ * upper-cased by `cardBusinessType` in citypass-portal/src/utils/id-card-html.ts). Keep the two in step.
+ */
+export const BUSINESS_TYPE_PLACEHOLDER = "TYPE OF BUSINESS";
+
+/**
+ * The record as it is printed: an empty business type is printed as `BUSINESS_TYPE_PLACEHOLDER`,
+ * so a card printed before the business type was filled in (e.g. right after an import) still scans
+ * (card-field-partial-match, empty business type).
+ */
+function withPrintedPlaceholders(record: CardRecord): CardRecord {
+  return record.businessType?.trim() ? record : { ...record, businessType: BUSINESS_TYPE_PLACEHOLDER };
+}
+
+/**
  * Per-field comparison of a printed card with the QR owner's record, in `CARD_FIELDS` order.
  * Fields not sent are `unread`. `printed.vendorId` must already be normalized. Name, association
  * and business type match when the words read are the record's own, in any slot, or when they match
  * field by field (see `poolStatuses`), after the record's photo-box initials are removed
- * (`stripRecordInitials`) and stray leading fragments are ignored (`readStatuses`). The vendor ID and the expiry date must be equal.
+ * (`stripRecordInitials`) and stray leading fragments are ignored (`readStatuses`). When the vendor ID
+ * matches, a mismatching association or business type still matches at 50% of its words
+ * (`fieldMostlyMatches`), and the name at 50% (`nameMostlyMatches`). The vendor ID must be equal; the expiry date must be equal, or (vendor ID matching) differ only by a later last digit of the day (`expiryMostlyMatches`).
  */
 export function compareCard(printed: PrintedCard, record: CardRecord): FieldCheck[] {
-  const text = readStatuses(stripRecordInitials(printed, record), record);
+  record = withPrintedPlaceholders(record);
+  const card = stripRecordInitials(printed, record);
+  const text = { ...readStatuses(card, record) };
+  const vendorId: FieldCheckStatus = printed.vendorId === record.id ? "match" : "mismatch";
+  const expiryDate: FieldCheckStatus =
+    printed.expiryDate === undefined
+      ? "unread"
+      : printed.expiryDate === record.expiryDate ||
+          (vendorId === "match" && expiryMostlyMatches(printed.expiryDate, record.expiryDate))
+        ? "match"
+        : "mismatch";
+  // Association and business type pass at 50% of their words when the vendor ID matches
+  // (card-field-partial-match): an OCR miss on one word no longer flags the card.
+  const partly = (field: "associationName" | "businessType"): FieldCheckStatus => {
+    const value = printed[field];
+    return text[field] === "mismatch" && vendorId === "match" && value !== undefined && fieldMostlyMatches(value, record[field] ?? "")
+      ? "match"
+      : text[field];
+  };
+  // A read that stopped after the name's wrapped tail (nameTailAsAssociation): the tail sent as the
+  // association completes the name, and the association itself was never read.
+  const tailOfName = nameTailAsAssociation(card, record, vendorId, text.associationName);
+  if (tailOfName) text.fullName = "match";
+  const associationName = tailOfName ? "unread" : partly("associationName");
+  const businessType = associationTailAsBusinessType(printed, record, vendorId, associationName) ? "unread" : partly("businessType");
+  const othersAgree =
+    vendorId === "match" &&
+    expiryDate !== "mismatch" &&
+    associationName !== "mismatch" &&
+    businessType !== "mismatch";
+  const fullName =
+    text.fullName === "mismatch" && othersAgree && printed.fullName !== undefined && nameMostlyMatches(printed.fullName, record.fullName)
+      ? "match"
+      : text.fullName;
   return [
-    { field: "vendorId", status: printed.vendorId === record.id ? "match" : "mismatch" },
-    { field: "fullName", status: text.fullName },
-    { field: "associationName", status: text.associationName },
-    { field: "businessType", status: text.businessType },
-    {
-      field: "expiryDate",
-      status: printed.expiryDate === undefined ? "unread" : printed.expiryDate === record.expiryDate ? "match" : "mismatch",
-    },
+    { field: "vendorId", status: vendorId },
+    { field: "fullName", status: fullName },
+    { field: "associationName", status: associationName },
+    { field: "businessType", status: businessType },
+    { field: "expiryDate", status: expiryDate },
   ];
+}
+
+/**
+ * True when the phone's read stopped after the name's wrapped second line, which it then sent as the
+ * association (card-name-tail-truncated-read). Example: "JAKOSALEM, ISIDRA" + "BALDIVING" for
+ * "JAKOSALEM, ISIDRA BALDIVING", association "PVO", with nothing read below. OCR has no font size,
+ * and the boundary re-split cannot empty a read field, so the name and association mismatched.
+ * Only when the vendor ID matches, the association does not match as read, no business type was read
+ * (the read stopped there), the association's words are the record name's own missing words
+ * (`movedWordsBelong`), and name + association match the record's name. The association is then
+ * "unread", not a match: it was never read.
+ */
+function nameTailAsAssociation(
+  printed: PrintedCard,
+  record: CardRecord,
+  vendorId: FieldCheckStatus,
+  associationName: FieldCheckStatus,
+): boolean {
+  if (vendorId !== "match" || associationName !== "mismatch") return false;
+  if (printed.fullName === undefined || printed.associationName === undefined || printed.businessType !== undefined) return false;
+  const name = words(printed.fullName);
+  const tail = words(printed.associationName);
+  if (name.length === 0 || tail.length === 0) return false;
+  if (!movedWordsBelong(name, tail, record.fullName)) return false;
+  return textMatches([...name, ...tail].join(" "), record.fullName);
+}
+
+/**
+ * True when the business type read is only the last word(s) of the recorded association, e.g.
+ * "ASSOCIATION" for "SAMPLE UNITED VENDORS and PHOTOGRAPHERS ASSOCIATION" with business type
+ * "KEYCHAIN". Verifier APKs up to the verifier-business-type-before-mayor fix dropped the business
+ * type line when OCR did not read the issuer right above "… Mayor", so the association's wrapped
+ * tail was sent as the business type. The business type was then not read at all: it is "unread"
+ * (not checked), not a mismatch. Only with the vendor ID matching and the association a match.
+ */
+function associationTailAsBusinessType(
+  printed: PrintedCard,
+  record: CardRecord,
+  vendorId: FieldCheckStatus,
+  associationName: FieldCheckStatus,
+): boolean {
+  if (vendorId !== "match" || associationName !== "match" || printed.businessType === undefined) return false;
+  const read = words(printed.businessType);
+  const association = words(record.associationName ?? "");
+  if (read.length === 0 || read.length >= association.length) return false;
+  if (words(record.businessType ?? "").join(" ") === read.join(" ")) return false;
+  return association.slice(-read.length).join(" ") === read.join(" ");
+}
+
+/**
+ * Share (0..1) of the registered name's words that must be found in the name read from the card.
+ * OCR sometimes misses a word (a wrapped last word) or adds a stray one from the background
+ * ("bila SAMPLEDAO, TESTMAD" for "SAMPLEDAO, TESTMAD KORANA": 2 of 3 words = 67%).
+ */
+export const NAME_PARTIAL_MATCH_RATIO = 0.5;
+/** Fewest registered name words that must be found, so a one-word overlap never passes on its own. */
+export const NAME_PARTIAL_MIN_WORDS = 2;
+/**
+ * Shortest word that counts toward the share. Initials ("F."), particles ("DE", "LA") and suffixes
+ * ("JR", "SR") are too weak to vouch for a name, so "BONJOVI P. SANTOS" is not 2 of 3 of
+ * "BONJOVI P. IWAYON".
+ */
+export const NAME_PARTIAL_MIN_WORD_LENGTH = 3;
+
+/**
+ * True when at least `NAME_PARTIAL_MATCH_RATIO` of the registered name's words of
+ * `NAME_PARTIAL_MIN_WORD_LENGTH`+ letters (and at least `NAME_PARTIAL_MIN_WORDS` of them) appear
+ * among the words read, each read word used once and compared with the same OCR tolerance as the word
+ * check. Extra words read are ignored. Only used when the vendor ID matches and no other field
+ * mismatches (`compareCard`), so a card printed with a different person's name (0 of 3) still
+ * mismatches.
+ */
+export function nameMostlyMatches(printedName: string, recordedName: string): boolean {
+  const recorded = words(recordedName).filter((word) => word.length >= NAME_PARTIAL_MIN_WORD_LENGTH);
+  if (recorded.length === 0) return false;
+  const pool = words(printedName);
+  let found = 0;
+  for (const word of recorded) {
+    const index = pool.findIndex((candidate) => poolWordMatches(candidate, word));
+    if (index < 0) continue;
+    pool.splice(index, 1);
+    found++;
+  }
+  return found >= NAME_PARTIAL_MIN_WORDS && found / recorded.length >= NAME_PARTIAL_MATCH_RATIO;
+}
+
+/**
+ * Share (0..1) of the registered association's or business type's words that must be found in the
+ * text read from the card (card-field-partial-match): "PLAZA SUGBO" for "PLAZA SUGBO VENDORS
+ * ASSOCIATION" is 2 of 4 = 50%.
+ */
+export const FIELD_PARTIAL_MATCH_RATIO = 0.5;
+
+/**
+ * True when at least `FIELD_PARTIAL_MATCH_RATIO` of the registered association's or business type's
+ * words of `NAME_PARTIAL_MIN_WORD_LENGTH`+ letters (and at least one) appear among the words read,
+ * each read word used once, with the same OCR word tolerance as the name check. Extra words read are
+ * ignored. Only used when the vendor ID matches (`compareCard`).
+ */
+export function fieldMostlyMatches(printedText: string, recordedText: string): boolean {
+  const recorded = words(recordedText).filter((word) => word.length >= NAME_PARTIAL_MIN_WORD_LENGTH);
+  if (recorded.length === 0) return false;
+  const pool = words(printedText);
+  let found = 0;
+  // Pass 1 pairs words as before; pass 2 tries stray-digit removal only on what is left, so the
+  // new tolerance can only add pairs, never take a word an earlier rule would have paired.
+  const unmatched: string[] = [];
+  for (const word of recorded) {
+    const index = pool.findIndex((candidate) => poolWordMatches(candidate, word));
+    if (index < 0) {
+      unmatched.push(word);
+      continue;
+    }
+    pool.splice(index, 1);
+    found++;
+  }
+  for (const word of unmatched) {
+    const index = pool.findIndex((candidate) => poolWordMatches(withoutStrayDigits(candidate, word), word));
+    if (index < 0) continue;
+    pool.splice(index, 1);
+    found++;
+  }
+  return found >= 1 && found / recorded.length >= FIELD_PARTIAL_MATCH_RATIO;
+}
+
+/** At most this many digits OCR stuck to the start or end of a word ("PVO4"): card-field-stray-digits. */
+export const MAX_STRAY_DIGITS = 2;
+const STRAY_DIGITS = new RegExp(`^[0-9]{0,${MAX_STRAY_DIGITS}}([A-Z].*[A-Z]|[A-Z])[0-9]{0,${MAX_STRAY_DIGITS}}$`);
+
+/**
+ * `read` without the 1–2 stray digits (in total) OCR attached at its start and/or end ("PVO4" → "PVO"), when the
+ * registered word has no digits (a real "ZONE4" is compared as read). Otherwise `read` unchanged.
+ */
+function withoutStrayDigits(read: string, recorded: string): string {
+  if (/[0-9]/.test(recorded)) return read;
+  const match = STRAY_DIGITS.exec(read);
+  return match && read.length - match[1].length <= MAX_STRAY_DIGITS ? match[1] : read;
+}
+
+/**
+ * True when the printed expiry differs from the record only by an OCR slip in the day's last digit
+ * (card-expiry-day-tolerance): same year, same month, same tens digit of the day, and the printed day
+ * at or after the recorded one ("2027-12-19" for "2027-12-13"). Only used when the vendor ID matches.
+ * The pass status is always computed from the recorded expiry, so this never makes a pass valid.
+ */
+export function expiryMostlyMatches(printedDate: string, recordedDate: string): boolean {
+  const printed = /^(\d{4})-(\d{2})-(\d{2})$/.exec(printedDate);
+  const recorded = /^(\d{4})-(\d{2})-(\d{2})$/.exec(recordedDate);
+  if (!printed || !recorded || !isIsoDate(printedDate) || !isIsoDate(recordedDate)) return false;
+  if (printed[1] !== recorded[1] || printed[2] !== recorded[2]) return false;
+  const day = Number(printed[3]);
+  const recordedDay = Number(recorded[3]);
+  return Math.floor(day / 10) === Math.floor(recordedDay / 10) && day >= recordedDay;
 }
 
 /** True when any read field differs from the record. */

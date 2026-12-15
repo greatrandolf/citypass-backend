@@ -61,7 +61,7 @@ type VerifyResult = {
 };
 type ActionResult = { scanId: string; action: string; actionAt: string; reportPhoto?: boolean };
 
-const DUPLICATE = "A vendor with this name is already registered in this association";
+const DUPLICATE = "A vendor with the same details is already registered in this association";
 const importRequest = (rows: unknown[], sourceName = "list.xlsx") => ({
   sourceName,
   associations: [TEST_ASSOCIATION, OTHER_ASSOCIATION],
@@ -130,6 +130,7 @@ describe("AC45 authorization", () => {
     ["peekNextVendorId", null],
     ["regenerateVendorQr", { vendorId: id(1) }],
     ["updateVendor", { vendorId: id(1), patch: { fullName: "Test Vendor Zz" } }],
+    ["setVendorStatus", { vendorId: id(1), active: false }],
     ["verifyPass", { token: "CP1.x.y" }],
     ["lookupPass", { vendorId: id(1) }],
     ["recordScanAction", { scanId: "missing-scan", action: "inspected" }],
@@ -267,19 +268,22 @@ describe("AC46 / AI4 issueVendor", () => {
     expect(ids).toEqual([1, 2, 3, 4, 5, 6].map(id));
   });
 
-  it("rejects duplicates (name + association, case/space-insensitive) with already-exists", async () => {
+  it("rejects duplicates (every detail the same, case/space-insensitive) with already-exists", async () => {
     await createAssociation(OTHER_ASSOCIATION);
     await officer.call("issueVendor", vendorInput(1));
-    const dup = vendorInput(1, { fullName: `  ${vendorInput(1).fullName.toUpperCase()} `, businessAddress: "Elsewhere" });
+    const dup = vendorInput(1, { fullName: `  ${vendorInput(1).fullName.toUpperCase()} `, businessAddress: "  TEST STREET 1 " });
     expect(await errorCode(officer.call("issueVendor", dup))).toBe("already-exists");
+    // duplicate-all-details: one different detail (here the address) makes it another vendor.
+    await expect(officer.call("issueVendor", vendorInput(1, { businessAddress: "Elsewhere" }))).resolves.toBeTruthy();
     // Same name in another association is not a duplicate.
     await expect(officer.call("issueVendor", vendorInput(1, { associationCode: "SVA" }))).resolves.toBeTruthy();
   });
 
-  it("birth dates tell same-name vendors apart only when both have one", async () => {
+  it("birth dates tell same-name vendors apart (blank equals only blank)", async () => {
     await officer.call("issueVendor", vendorInput(3, { birthDate: "1980-01-01" }));
     await expect(officer.call("issueVendor", vendorInput(3, { birthDate: "1981-01-01" }))).resolves.toBeTruthy();
-    expect(await errorCode(officer.call("issueVendor", vendorInput(3, { birthDate: null })))).toBe("already-exists");
+    await expect(officer.call("issueVendor", vendorInput(3, { birthDate: null }))).resolves.toBeTruthy();
+    expect(await errorCode(officer.call("issueVendor", vendorInput(3, { birthDate: "1980-01-01" })))).toBe("already-exists");
   });
 
   it("rejects concurrent duplicates: exactly one wins", async () => {
@@ -322,6 +326,62 @@ describe("AC46 / AI4 issueVendor", () => {
   });
 });
 
+/** ci-location-live-view AC6–AC7: the portal can no longer set a pin when issuing or importing. */
+describe("live-view AC6 issueVendor refuses a pin", () => {
+  beforeEach(resetData);
+
+  it("a pin → invalid-argument with the field error; no vendor doc and the ID counter does not move", async () => {
+    const next = await officer.call<{ id: string }>("peekNextVendorId");
+    for (const businessLocation of ["10.2934,123.9012", "garbage", 123]) {
+      const error = await failure(officer.call("issueVendor", vendorInput(1, { businessLocation })));
+      expect(error.code).toBe("invalid-argument");
+      expect(error.details).toEqual({ fieldErrors: { businessLocation: "The pin is set with CI Location in the app" } });
+    }
+    expect((await adminDb().collection("vendors").get()).size).toBe(0);
+    expect(await officer.call("peekNextVendorId")).toEqual(next);
+  });
+
+  it("null, blank or left out → issued with no pin", async () => {
+    const inputs = [vendorInput(1, { businessLocation: null }), vendorInput(2, { businessLocation: "" }), vendorInput(3)];
+    for (const input of inputs) {
+      const v = await officer.call<VendorDto & { businessLocation: string | null }>("issueVendor", input);
+      expect(v.businessLocation).toBeNull();
+      expect((await adminDb().doc(`vendors/${v.id}`).get()).get("businessLocation")).toBeNull();
+    }
+  });
+});
+
+describe("live-view AC7 importVendors drops a location silently", () => {
+  beforeEach(resetData);
+
+  const rows = (withPin: boolean) =>
+    [
+      importRow(1, { row: 4 }),
+      importRow(2, { row: 5 }),
+      importRow(3, { row: 6 }),
+    ].map((row, i) => (withPin ? { ...row, businessLocation: ["10.2934,123.9012", "garbage", 123][i] } : row));
+  const summary = (r: ImportResult) => ({
+    created: r.created.map((v) => ({ id: v.id, fullName: v.fullName, source: v.source, businessLocation: (v as { businessLocation?: unknown }).businessLocation })),
+    skipped: r.skipped,
+    warnings: r.warnings,
+    associations: r.associations,
+    expiryDate: r.expiryDate,
+  });
+
+  it("rows with a valid pin, a malformed value or a number import like the same rows without the key", async () => {
+    const withPin = await officer.call<ImportResult>("importVendors", importRequest(rows(true)));
+    expect(withPin.created).toHaveLength(3);
+    expect(withPin.skipped).toEqual([]);
+    expect(withPin.warnings).toEqual([]);
+    for (const v of withPin.created) {
+      expect((await adminDb().doc(`vendors/${v.id}`).get()).get("businessLocation")).toBeNull();
+    }
+    await resetData();
+    const without = await officer.call<ImportResult>("importVendors", importRequest(rows(false)));
+    expect(summary(withPin)).toEqual(summary(without));
+  });
+});
+
 describe("AC47 / AI1–AI3 importVendors", () => {
   beforeEach(resetData);
 
@@ -330,11 +390,21 @@ describe("AC47 / AI1–AI3 importVendors", () => {
     const rows = [
       importRow(2, { row: 4 }),
       importRow(3, { row: 5, fullName: "" }),
-      // Duplicate of the stored vendor (which has no birth date).
-      importRow(1, { row: 6, fullName: vendorInput(1).fullName }),
+      // Duplicate of the stored vendor: every detail the same (case/space-insensitive).
+      importRow(1, {
+        row: 6,
+        fullName: vendorInput(1).fullName,
+        businessAddress: "Test Street 1",
+        contactNumber: vendorInput(1).contactNumber,
+        birthDate: null,
+        civilStatus: null,
+        birthPlace: null,
+        residentialAddress: null,
+        registeredBarangay: null,
+      }),
       importRow(4, { row: 7, contactNumber: "0917 - 000 - 0000" }),
       importRow(5, { row: 8, contactNumber: "N/A", birthDate: null }),
-      importRow(4, { row: 9 }), // duplicate of row 7 (same name, association and birth date)
+      importRow(4, { row: 9, contactNumber: "0917 - 000 - 0000" }), // duplicate of row 7 (every detail the same)
       importRow(6, { row: 10, contactNumber: "12345" }),
       importRow(2, { sheet: "Sheet2", row: 4, associationCode: "SVA" }), // other association: not a duplicate
     ];
@@ -887,13 +957,17 @@ describe("VE3 / VE5 updateVendor", () => {
   it("rejects a name that duplicates ANOTHER vendor; keeping its own name is fine", async () => {
     const a = await officer.call<VendorDto>("issueVendor", vendorInput(1));
     const b = await officer.call<VendorDto>("issueVendor", vendorInput(2));
+    // duplicate-all-details: a duplicate only when every detail then matches the other vendor.
+    // ci-location-live-view: the address is locked in the portal, so b's address is seeded to match a's.
+    await adminDb().doc(`vendors/${b.id}`).update({ businessAddress: "Test Street 1" });
     expect(
       await errorCode(officer.call("updateVendor", { vendorId: b.id, patch: { fullName: a.fullName.toUpperCase() } })),
     ).toBe("already-exists");
     expect((await adminDb().doc(`vendors/${b.id}`).get()).get("fullName")).toBe(b.fullName);
+    // Its own name and its own (unchanged) address are fine.
     const same = await officer.call<VendorDto>("updateVendor", {
       vendorId: a.id,
-      patch: { fullName: a.fullName, businessAddress: "Elsewhere" },
+      patch: { fullName: a.fullName, businessAddress: "Test Street 1" },
     });
     expect(same.fullName).toBe(a.fullName);
   });

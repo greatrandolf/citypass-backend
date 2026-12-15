@@ -2,13 +2,20 @@ import { Timestamp } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 import { requireOfficer } from "../lib/auth.js";
 import { callable } from "../lib/callable.js";
+import { normalizePin, portalPinChanged } from "../lib/ci-location.js";
 import { COLLECTIONS } from "../lib/config.js";
 import { manilaDate, type IsoDateParts } from "../lib/dates.js";
 import { db, loadOfficer } from "../lib/firebase.js";
 import { signQrToken, unverifiedIat } from "../lib/qr-token.js";
 import { QR_SIGNING_PRIVATE_KEY, signingKey } from "../lib/secrets.js";
-import { toVendorDto, type AssociationDoc, type VendorDoc, type VendorDto } from "../lib/types.js";
 import {
+  toVendorDto,
+  type AssociationDoc,
+  type VendorDoc,
+  type VendorDto,
+} from "../lib/types.js";
+import {
+  cleanText,
   hasErrors,
   isDuplicateOf,
   isPlainObject,
@@ -22,6 +29,7 @@ import {
   type VendorFields,
 } from "../lib/validation.js";
 import { isVendorId } from "../lib/vendor-id.js";
+import { assertVendorEditable } from "./set-vendor-status.js";
 
 /** Editable fields; a string sets the value, null (or "") clears an optional one. */
 export type VendorPatch = Partial<Record<VendorField, string | null>>;
@@ -80,6 +88,7 @@ export function fieldsOf(doc: VendorDoc): VendorFields {
     emergencyContactAddress: s(doc.emergencyContactAddress),
     emergencyContactNumber: s(doc.emergencyContactNumber),
     expiryDate: s(doc.expiryDate),
+    businessLocation: s(doc.businessLocation),
   };
 }
 
@@ -89,7 +98,7 @@ export type PatchOutcome =
       ok: true;
       vendor: PreparedVendor;
       associationChanged: boolean;
-      /** Name, association or birth date changed: the duplicate check must run. */
+      /** A detail the duplicate rule compares changed: the duplicate check must run. */
       identityChanged: boolean;
       expiryChanged: boolean;
     };
@@ -104,25 +113,62 @@ export function applyVendorPatch(current: VendorDoc, patch: VendorPatch, today: 
     if (value !== undefined) merged[key] = value ?? "";
   }
   const errors = validateVendorFields(merged, today);
+  // ci-location-live-view (Q3): the address and pin are locked, so their rules are waived while the
+  // merged value equals the stored one (an imported vendor with a blank address can still be saved).
+  if (sameAddress(current.businessAddress, merged.businessAddress)) delete errors.businessAddress;
+  const pinUnchanged = samePin(current.businessLocation, merged.businessLocation ?? "");
+  if (pinUnchanged) delete errors.businessLocation;
   if (hasErrors(errors)) return { ok: false, errors };
-  const vendor = prepareVendor(merged);
+  const prepared = prepareVendor(merged);
+  // An unchanged pin is kept exactly as stored (also a legacy value the format rule would reject).
+  const vendor: PreparedVendor = pinUnchanged ? { ...prepared, businessLocation: current.businessLocation ?? null } : prepared;
   return {
     ok: true,
     vendor,
     associationChanged: vendor.associationCode !== current.associationCode,
-    identityChanged:
-      vendor.fullNameKey !== current.fullNameKey ||
-      vendor.associationCode !== current.associationCode ||
-      vendor.birthDate !== (current.birthDate ?? null),
+    // Any detail the duplicate rule compares changed (a no-op edit never collides with itself).
+    identityChanged: !isDuplicateOf(vendor, current),
     expiryChanged: vendor.expiryDate !== current.expiryDate,
   };
 }
 
+function sameAddress(stored: string | null | undefined, next: string): boolean {
+  return cleanText(stored ?? "") === cleanText(next);
+}
+
+/** Same pin: equal after normalization (null, "" and absent are all "no pin"), or the same raw text. */
+function samePin(stored: string | null | undefined, next: string | null): boolean {
+  const raw = (next ?? "").trim();
+  if (raw && raw === (stored ?? "").trim()) return true;
+  // A non-blank value that does not parse is never "the same" as a stored pin or as no pin.
+  if (raw && normalizePin(raw) === null) return false;
+  return !portalPinChanged(stored, next);
+}
+
 /**
- * Edits a vendor's details (officers only). Same validation as `issueVendor`; a name/association/
- * birth date change is checked for duplicates against OTHER vendors. Changing the expiry re-signs
- * the QR token, so the previous token then verifies as `mismatch`. `id`, `issuedAt` and `source`
- * never change; photos go through `setVendorPhoto`.
+ * ci-location-live-view (D1, D3): an existing vendor's business address and pin cannot change in the
+ * portal; only the inspector app's CI Location sets the pin. Keys left out of the patch, or carrying
+ * the stored value (after normalization), pass: older portal builds send every field. A moved, added,
+ * removed or malformed pin is a change. Pure; exported for unit tests.
+ */
+export function lockedFieldChanges(current: VendorDoc, patch: VendorPatch): FieldErrors {
+  const errors: FieldErrors = {};
+  if (Object.hasOwn(patch, "businessAddress") && !sameAddress(current.businessAddress, patch.businessAddress ?? "")) {
+    errors.businessAddress = VENDOR_FORM_MESSAGES.businessAddressLocked;
+  }
+  if (Object.hasOwn(patch, "businessLocation") && !samePin(current.businessLocation, patch.businessLocation ?? null)) {
+    errors.businessLocation = VENDOR_FORM_MESSAGES.businessLocationLocked;
+  }
+  return errors;
+}
+
+/**
+ * Edits a vendor's details (officers only). Same validation as `issueVendor`; a change to any detail
+ * the duplicate rule compares is checked for duplicates (all details equal) against OTHER vendors.
+ * Changing the expiry re-signs the QR token, so the previous token then verifies as `mismatch`. `id`, `issuedAt` and `source`
+ * never change; photos go through `setVendorPhoto`. A deactivated vendor is `failed-precondition`.
+ * The business address and pin are locked (`lockedFieldChanges`); `updateVendor` never writes
+ * `locationVerification` or `locationHistory` (ci-location-live-view).
  */
 export const updateVendor = callable<UpdateVendorRequest, VendorDto>(
   "updateVendor",
@@ -137,6 +183,11 @@ export const updateVendor = callable<UpdateVendorRequest, VendorDto>(
       const snap = await tx.get(ref);
       if (!snap.exists) throw new HttpsError("not-found", "Vendor not found.");
       const current = snap.data() as VendorDoc;
+      // A deactivated vendor is restored first, then edited (Amendment E); nothing is written.
+      assertVendorEditable(current);
+
+      const locked = lockedFieldChanges(current, patch);
+      if (hasErrors(locked)) throw invalid(locked);
 
       const outcome = applyVendorPatch(current, patch, manilaDate(now));
       if (!outcome.ok) throw invalid(outcome.errors);
@@ -160,9 +211,9 @@ export const updateVendor = callable<UpdateVendorRequest, VendorDto>(
         const duplicate = others.docs
           .filter((d) => d.id !== vendorId)
           .map((d) => d.data() as VendorDoc)
-          .some((other) => isDuplicateOf(vendor, { ...other, birthDate: other.birthDate ?? null }));
+          .some((other) => isDuplicateOf(vendor, other));
         if (duplicate) {
-          throw new HttpsError("already-exists", "A vendor with this name is already registered in this association.");
+          throw new HttpsError("already-exists", "A vendor with the same details is already registered in this association.");
         }
       }
 
@@ -173,11 +224,12 @@ export const updateVendor = callable<UpdateVendorRequest, VendorDto>(
         qrToken = signQrToken(signingKey(), { id: vendorId, exp: vendor.expiryDate }, now, (previousIat ?? -1) + 1);
       }
 
+      const at = Timestamp.fromDate(now);
       const changes = {
         ...vendor,
         associationName,
         qrToken,
-        updatedAt: Timestamp.fromDate(now),
+        updatedAt: at,
         updatedBy: caller.uid,
       };
       tx.update(ref, changes);

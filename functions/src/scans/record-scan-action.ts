@@ -7,13 +7,22 @@ import { requireStaff } from "../lib/auth.js";
 import { callable } from "../lib/callable.js";
 import { COLLECTIONS, REPORT_PHOTO_MAX_BYTES, reportPhotoPath } from "../lib/config.js";
 import { db, loadOfficer } from "../lib/firebase.js";
-import type { PassStatus, ScanAction, ScanActionDto, ScanDoc } from "../lib/types.js";
+import type { PassStatus, ReportLocation, ScanAction, ScanActionDto, ScanDoc } from "../lib/types.js";
 import { isPlainObject } from "../lib/validation.js";
+import { parseReportExtras } from "./report-input.js";
 
 /** The photo of the ID card sent with a `reported` action (scan-report-photo, Amendment A1). */
 export type ReportPhotoInput = { contentType: "image/jpeg"; /** Base64 (standard alphabet, padded). */ data: string };
 
-export type RecordScanActionRequest = { scanId: string; action: ScanAction; reportPhoto?: ReportPhotoInput };
+export type RecordScanActionRequest = {
+  scanId: string;
+  action: ScanAction;
+  reportPhoto?: ReportPhotoInput;
+  /** Inspector's note (inspector-reports-log D8): trimmed, at most 500 characters; only with `reported`. */
+  reportNote?: string;
+  /** Where the report was made (inspector-reports-log D9); only with `reported`. */
+  reportLocation?: ReportLocation;
+};
 
 export const SCAN_ACTIONS: readonly ScanAction[] = ["inspected", "renewal-flagged", "reported"];
 
@@ -62,8 +71,10 @@ export function parseRecordScanActionRequest(data: unknown): RecordScanActionReq
   if (!isScanAction(action)) {
     throw new HttpsError("invalid-argument", `action must be one of: ${SCAN_ACTIONS.join(", ")}.`);
   }
+  // inspector-reports-log: optional note and location (absent fields keep the old request shape).
+  const extras = parseReportExtras(data, action);
   const { reportPhoto } = data;
-  if (reportPhoto === undefined) return { scanId, action };
+  if (reportPhoto === undefined) return { scanId, action, ...extras };
   if (
     !isPlainObject(reportPhoto) ||
     reportPhoto.contentType !== "image/jpeg" ||
@@ -73,7 +84,7 @@ export function parseRecordScanActionRequest(data: unknown): RecordScanActionReq
     throw new HttpsError("invalid-argument", SCAN_ACTION_MESSAGES.photoShape);
   }
   if (action !== "reported") throw new HttpsError("invalid-argument", SCAN_ACTION_MESSAGES.photoAction);
-  return { scanId, action, reportPhoto: { contentType: "image/jpeg", data: reportPhoto.data } };
+  return { scanId, action, reportPhoto: { contentType: "image/jpeg", data: reportPhoto.data }, ...extras };
 }
 
 /**
@@ -96,11 +107,25 @@ export function decodeReportPhoto(data: string): Buffer {
  * `permission-denied` (not the scanner), `failed-precondition` (already recorded, or the action
  * does not fit the status). Pure, so it is unit tested without Firestore.
  */
-export function assertCanRecord(scan: Pick<ScanDoc, "status" | "scannedBy" | "action"> | null, uid: string, action: ScanAction): void {
+export function assertCanRecord(
+  scan: Pick<ScanDoc, "status" | "scannedBy" | "action" | "offSite" | "reportPhotoPath"> | null,
+  uid: string,
+  action: ScanAction,
+): "new" | "off-site-photo" {
   if (!scan) throw new HttpsError("not-found", SCAN_ACTION_MESSAGES.notFound);
   if (scan.scannedBy !== uid) throw new HttpsError("permission-denied", SCAN_ACTION_MESSAGES.notOwner);
+  if (isOffSitePhotoAllowed(scan, action)) return "off-site-photo";
   if (scan.action) throw new HttpsError("failed-precondition", SCAN_ACTION_MESSAGES.alreadyRecorded);
   if (!actionFitsStatus(action, scan.status)) throw new HttpsError("failed-precondition", SCAN_ACTION_MESSAGES.wrongStatus);
+  return "new";
+}
+
+/**
+ * off-site-vending-report: verifyPass already logged an off-site check as `reported`; its scanner
+ * may still add the captured ID-card photo to that report, once.
+ */
+function isOffSitePhotoAllowed(scan: Pick<ScanDoc, "action" | "offSite" | "reportPhotoPath">, action: ScanAction): boolean {
+  return action === "reported" && scan.action === "reported" && !!scan.offSite && !scan.reportPhotoPath;
 }
 
 /** Deletes this request's photo after its transaction failed (never linked). Best effort; never throws. */
@@ -124,16 +149,23 @@ async function deleteUnlinkedPhoto(scanId: string, path: string): Promise<void> 
  * When the transaction fails (e.g. a concurrent report won), this request's object is deleted, so
  * the linked photo is always the winner's and no orphan is left. A failed write leaves the scan
  * unreported, so the app can retry. Calls without `reportPhoto` behave as before.
+ *
+ * inspector-reports-log: a `reported` action may also carry `reportNote` and `reportLocation`
+ * (validated before anything is read or written), and sets `investigation: { status: 'new' }`.
  */
 export const recordScanAction = callable<RecordScanActionRequest, ScanActionDto>("recordScanAction", async (request) => {
   const caller = await requireStaff(request.auth, ["officer", "inspector"], loadOfficer);
-  const { scanId, action, reportPhoto } = parseRecordScanActionRequest(request.data);
+  const { scanId, action, reportPhoto, reportNote, reportLocation } = parseRecordScanActionRequest(request.data);
+  // A follow-up on an off-site report (already logged) only adds the captured photo.
+  const existing = await db().collection(COLLECTIONS.scans).doc(scanId).get();
+  const mode = assertCanRecord(existing.exists ? (existing.data() as ScanDoc) : null, caller.uid, action);
+  if (mode === "off-site-photo" && !reportPhoto) {
+    throw new HttpsError("failed-precondition", SCAN_ACTION_MESSAGES.alreadyRecorded);
+  }
   const ref = db().collection(COLLECTIONS.scans).doc(scanId);
 
   let photoPath: string | null = null;
   if (reportPhoto) {
-    const snap = await ref.get();
-    assertCanRecord(snap.exists ? (snap.data() as ScanDoc) : null, caller.uid, action);
     const bytes = decodeReportPhoto(reportPhoto.data);
     photoPath = reportPhotoPath(scanId, randomUUID());
     try {
@@ -155,12 +187,36 @@ export const recordScanAction = callable<RecordScanActionRequest, ScanActionDto>
   try {
     await db().runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      assertCanRecord(snap.exists ? (snap.data() as ScanDoc) : null, caller.uid, action);
-      tx.update(ref, { action, actionBy: caller.uid, actionAt, ...(photoPath ? { reportPhotoPath: photoPath } : {}) });
+      const now = assertCanRecord(snap.exists ? (snap.data() as ScanDoc) : null, caller.uid, action);
+      if (now !== mode) throw new HttpsError("failed-precondition", SCAN_ACTION_MESSAGES.alreadyRecorded);
+      if (now === "off-site-photo") {
+        // The report, its time, location and investigation stay as verifyPass logged them.
+        tx.update(ref, { reportPhotoPath: photoPath, offSitePhotoAt: actionAt });
+        return;
+      }
+      tx.update(ref, {
+        action,
+        actionBy: caller.uid,
+        actionAt,
+        ...(photoPath ? { reportPhotoPath: photoPath } : {}),
+        ...(reportNote ? { reportNote } : {}),
+        ...(reportLocation ? { reportLocation } : {}),
+        // inspector-reports-log: every new report starts as New in the portal's investigation workflow.
+        ...(action === "reported" ? { investigation: { status: "new", updatedAt: actionAt, updatedBy: caller.uid } } : {}),
+      });
     });
   } catch (error) {
     if (photoPath) await deleteUnlinkedPhoto(scanId, photoPath);
     throw error;
   }
-  return { scanId, action, actionAt: actionAt.toDate().toISOString(), ...(photoPath ? { reportPhoto: true } : {}) };
+  // For an off-site report the report's time stays the time verifyPass logged it.
+  const loggedAt = mode === "off-site-photo" ? (existing.data() as ScanDoc).actionAt : null;
+  return {
+    scanId,
+    action,
+    actionAt: (loggedAt instanceof Timestamp ? loggedAt : actionAt).toDate().toISOString(),
+    ...(photoPath ? { reportPhoto: true } : {}),
+    ...(reportNote ? { note: true } : {}),
+    ...(reportLocation ? { location: true } : {}),
+  };
 });

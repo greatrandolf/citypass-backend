@@ -8,6 +8,7 @@ import { QR_SIGNING_PRIVATE_KEY, signingKey } from "../lib/secrets.js";
 import { toVendorDto, type AssociationDoc, type VendorDto } from "../lib/types.js";
 import {
   hasErrors,
+  issueLocationError,
   isPlainObject,
   prepareVendor,
   readVendorFields,
@@ -37,6 +38,11 @@ export type IssueVendorRequest = {
   emergencyContactAddress?: string | null;
   emergencyContactNumber?: string | null;
   expiryDate: string;
+  /**
+   * Accepted only blank or null; refused otherwise (ci-location-live-view): the pin is set with CI
+   * Location in the inspector app, so a new vendor never has one.
+   */
+  businessLocation?: string | null;
   photoUri?: string | null;
 };
 
@@ -51,8 +57,10 @@ export const issueVendor = callable<IssueVendorRequest, VendorDto>(
     if (!isPlainObject(request.data)) throw new HttpsError("invalid-argument", "Vendor details are required.");
 
     const now = new Date();
-    const fields = readVendorFields(request.data);
-    const errors: FieldErrors = validateVendorFields(fields, manilaDate(now));
+    // The pin is never taken from the portal: a new vendor's `businessLocation` is always null.
+    const fields = { ...readVendorFields(request.data), businessLocation: "" };
+    // Checked before the association read and any write, so a refused pin uses no vendor ID.
+    const errors: FieldErrors = { ...validateVendorFields(fields, manilaDate(now)), ...issueLocationError(request.data) };
     if (hasErrors(errors)) throw invalid(errors);
 
     const prepared = prepareVendor(fields);
@@ -67,12 +75,14 @@ export const issueVendor = callable<IssueVendorRequest, VendorDto>(
       key: signingKey(),
     });
     if (outcome.kind === "duplicate") {
-      throw new HttpsError("already-exists", "A vendor with this name is already registered in this association.");
+      throw new HttpsError("already-exists", "A vendor with the same details is already registered in this association.");
     }
     if (outcome.kind === "exhausted") {
       throw new HttpsError("resource-exhausted", "No more vendor IDs are available for this year.");
     }
     return toVendorDto(outcome.vendor);
   },
-  { secrets: [QR_SIGNING_PRIVATE_KEY] },
+  // Worst case about 30 s (20 s contention budget + one SDK backoff <= 5.06 s + one attempt; see
+  // `issueVendors`), so a contended create fails busy well before the timeout.
+  { secrets: [QR_SIGNING_PRIVATE_KEY], limits: { timeoutSeconds: 60 } },
 );

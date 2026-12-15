@@ -156,6 +156,17 @@ describe("scan actions", () => {
       expect(codeOf(() => assertCanRecord(scan, "u1", "reported"))).toBe("failed-precondition");
       expect(codeOf(() => assertCanRecord({ ...scan, status: "expired" }, "u1", "inspected"))).toBe("failed-precondition");
     });
+    it("off-site report (off-site-vending-report): its scanner may add the photo once", () => {
+      const offSite = { distanceM: 506, limitM: 300, designated: { lat: 10.29, lng: 123.9 } };
+      const logged = { ...scan, action: "reported" as const, offSite };
+      expect(assertCanRecord(logged, "u1", "reported")).toBe("off-site-photo");
+      expect(assertCanRecord(scan, "u1", "inspected")).toBe("new");
+      expect(codeOf(() => assertCanRecord(logged, "u2", "reported"))).toBe("permission-denied");
+      expect(codeOf(() => assertCanRecord(logged, "u1", "inspected"))).toBe("failed-precondition");
+      expect(codeOf(() => assertCanRecord({ ...logged, reportPhotoPath: "scan-reports/s/p.jpg" }, "u1", "reported"))).toBe("failed-precondition");
+      // A plain report without an off-site finding stays once only.
+      expect(codeOf(() => assertCanRecord({ ...scan, status: "revoked", action: "reported" }, "u1", "reported"))).toBe("failed-precondition");
+    });
   });
 });
 
@@ -238,5 +249,41 @@ describe("recordScanAction reportPhoto (scan-report-photo AC5, AC13)", () => {
     ["over 2 MB", jpeg(REPORT_PHOTO_MAX_BYTES + 1).toString("base64")],
   ])("decodeReportPhoto rejects %s with failed-precondition / report-photo-invalid", (_, data) => {
     expect(detailsOf(() => decodeReportPhoto(data))).toEqual({ code: "failed-precondition", reason: REPORT_PHOTO_INVALID_REASON });
+  });
+});
+
+/** inspector-reports-log AC1: the optional note and location of a report (D8, D9, D11). */
+describe("recordScanAction reportNote / reportLocation (inspector-reports-log AC1)", () => {
+  const location = { lat: 10.29361, lng: 123.90245, accuracyM: 12 };
+
+  it("trims the note and keeps the location with reported", () => {
+    expect(parseRecordScanActionRequest({ scanId: "s1", action: "reported", reportNote: "  Seen at stall 4  ", reportLocation: location })).toStrictEqual({
+      scanId: "s1",
+      action: "reported",
+      reportNote: "Seen at stall 4",
+      reportLocation: location,
+    });
+  });
+
+  it("works together with a photo", () => {
+    const data = Buffer.from([0xff, 0xd8, 0xff, 0x00]).toString("base64");
+    expect(
+      parseRecordScanActionRequest({ scanId: "s1", action: "reported", reportPhoto: { contentType: "image/jpeg", data }, reportNote: "x" }),
+    ).toStrictEqual({ scanId: "s1", action: "reported", reportPhoto: { contentType: "image/jpeg", data }, reportNote: "x" });
+  });
+
+  it("a blank note is not stored; the old request shape is unchanged", () => {
+    expect(parseRecordScanActionRequest({ scanId: "s1", action: "reported", reportNote: "   " })).toStrictEqual({ scanId: "s1", action: "reported" });
+    expect(parseRecordScanActionRequest({ scanId: "s1", action: "inspected" })).toStrictEqual({ scanId: "s1", action: "inspected" });
+  });
+
+  it.each([
+    ["a note over 500 characters", { action: "reported", reportNote: "a".repeat(501) }],
+    ["a note with inspected", { action: "inspected", reportNote: "x" }],
+    ["a location with inspected", { action: "inspected", reportLocation: location }],
+    ["lat 91", { action: "reported", reportLocation: { ...location, lat: 91 } }],
+    ["accuracyM -1", { action: "reported", reportLocation: { ...location, accuracyM: -1 } }],
+  ])("invalid-argument for %s", (_, patch) => {
+    expect(codeOf(() => parseRecordScanActionRequest({ scanId: "s1", ...patch }))).toBe("invalid-argument");
   });
 });

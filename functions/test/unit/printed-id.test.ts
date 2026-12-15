@@ -126,16 +126,16 @@ describe("decidePass with a printed ID", () => {
 describe("parseVerifyPassRequest", () => {
   it("normalizes the printed ID (trim + upper-case) so any letter case matches", async () => {
     const parsed = parseVerifyPassRequest({ token: "t", printedId: "  ceb-vnd-2026-0418 " });
-    expect(parsed).toEqual({ token: "t", printedId: QR_ID, printed: null });
+    expect(parsed).toEqual({ token: "t", printedId: QR_ID, printed: null, scanLocation: null });
     const v = vendor();
     expect((await decide(v.qrToken!, v, parsed.printedId)).status).toBe("valid");
     expect(normalizePrintedId("ceb-Vnd-2026-0135")).toBe(OTHER_ID);
   });
 
   it("absent or null printedId is null (backward compatible)", () => {
-    expect(parseVerifyPassRequest({ token: "t" })).toEqual({ token: "t", printedId: null, printed: null });
-    expect(parseVerifyPassRequest({ token: "t", printedId: null })).toEqual({ token: "t", printedId: null, printed: null });
-    expect(parseVerifyPassRequest("garbage")).toEqual({ token: undefined, printedId: null, printed: null });
+    expect(parseVerifyPassRequest({ token: "t" })).toEqual({ token: "t", printedId: null, printed: null, scanLocation: null });
+    expect(parseVerifyPassRequest({ token: "t", printedId: null })).toEqual({ token: "t", printedId: null, printed: null, scanLocation: null });
+    expect(parseVerifyPassRequest("garbage")).toEqual({ token: undefined, printedId: null, printed: null, scanLocation: null });
   });
 
   it.each(["", "   ", "x", "CEB-VND-2026-0000", "CEB-VND-26-0418", "CEB-VND-2026-418", 42, {}, true])(

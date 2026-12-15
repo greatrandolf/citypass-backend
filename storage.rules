@@ -2,7 +2,9 @@ rules_version = '2';
 
 // Officers (custom claim `officer: true`) can read vendor photos and upload JPEG/PNG photos up to
 // 2 MB to vendor-photos/{vendorId}/{file}. Inspectors (claim `inspector: true`, the scanner app) can
-// only read them, for the face check on a scan result. Deletes and every other path are denied.
+// only read them, for the face check on a scan result. Credit Investigation Location accounts (claim
+// `ciLocation: true`, ci-location-role) may also only read them, for the vendor panel of the CI
+// Location tab. Deletes and every other path are denied.
 // A Super Admin has every role claim expanded (Amendment A), so it passes as an officer; `superAdmin`
 // alone grants nothing.
 //
@@ -16,6 +18,12 @@ rules_version = '2';
 // only by the `submitRouteCheckIn` callable (Admin SDK). No client may write or delete them; holders of
 // the `streetSweeper` claim (an expanded Super Admin has it) may read them. Claim-only, like the rules
 // above (no firestore.get()).
+//
+// ci-location-photos/{vendorId}/{requestId}.jpg (ci-location-verification): the storefront photo
+// a CI Location account takes when verifying a vendor's location on site. Only the `setVerifiedLocation` callable
+// writes it (Admin SDK, after its role, QR, accuracy and JPEG checks). No client may read, write or
+// delete it, not even a Super Admin: officers get a re-encoded copy without metadata through
+// `getVendorLocationPhoto`.
 service firebase.storage {
   match /b/{bucket}/o {
     function isOfficer() {
@@ -24,6 +32,10 @@ service firebase.storage {
 
     function isInspector() {
       return request.auth != null && request.auth.token.get('inspector', false) == true;
+    }
+
+    function isCiLocation() {
+      return request.auth != null && request.auth.token.get('ciLocation', false) == true;
     }
 
     function isAdmin() {
@@ -35,7 +47,7 @@ service firebase.storage {
     }
 
     match /vendor-photos/{allPaths=**} {
-      allow read: if isOfficer() || isInspector();
+      allow read: if isOfficer() || isInspector() || isCiLocation();
     }
 
     match /vendor-photos/{vendorId}/{fileName} {
@@ -53,6 +65,10 @@ service firebase.storage {
     match /sweeper-check-ins/{allPaths=**} {
       allow read: if isSweeperStaff();
       allow write: if false;
+    }
+
+    match /ci-location-photos/{allPaths=**} {
+      allow read, write: if false;
     }
   }
 }

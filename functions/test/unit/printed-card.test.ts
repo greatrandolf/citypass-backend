@@ -3,7 +3,10 @@ import { generateKeyPairSync } from "node:crypto";
 import { Timestamp } from "firebase-admin/firestore";
 import { describe, expect, it } from "vitest";
 import {
+  BUSINESS_TYPE_PLACEHOLDER,
   compareCard,
+  expiryMostlyMatches,
+  fieldMostlyMatches,
   hasMismatch,
   levenshtein,
   normalizeCardText,
@@ -12,8 +15,11 @@ import {
   similarity,
   textMatches,
   textStatuses,
+  type CardField,
   type CardRecord,
   type PrintedCard,
+  nameMostlyMatches,
+  NAME_PARTIAL_MATCH_RATIO,
 } from "../../src/lib/printed-card.js";
 import { buildKeyRing, loadSigningKey, signQrToken } from "../../src/lib/qr-token.js";
 import type { VendorDoc } from "../../src/lib/types.js";
@@ -243,11 +249,12 @@ describe("parseVerifyPassRequest with printed", () => {
       token: "t",
       printedId: QR_ID,
       printed: { vendorId: QR_ID, fullName: "TESTVENDOR, ALPHA B.", expiryDate: "2027-11-24" },
+      scanLocation: null,
     });
   });
 
   it("printedId alone stays the typed flow (no printed); equal printedId + printed is accepted", () => {
-    expect(parseVerifyPassRequest({ token: "t", printedId: QR_ID })).toEqual({ token: "t", printedId: QR_ID, printed: null });
+    expect(parseVerifyPassRequest({ token: "t", printedId: QR_ID })).toEqual({ token: "t", printedId: QR_ID, printed: null, scanLocation: null });
     expect(parseVerifyPassRequest({ token: "t", printedId: QR_ID, printed: { vendorId: QR_ID } }).printed).toEqual({ vendorId: QR_ID });
   });
 
@@ -328,20 +335,17 @@ describe("compareCard: words moved across the name / association / business type
     expect(statuses(read({ businessType: undefined }))).toEqual(["match", "match", "match", "unread", "match"]);
   });
 
-  it("a different surname moved into the association is still a name mismatch", () => {
+  it("a different surname moved into the association: 2 of 3 name words, accepted by the 50% rule", () => {
     const checks = compareCard(read({ associationName: "SANTOS OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION" }), WRAPPED);
-    expect(checks.map((c) => c.status)).toEqual(["match", "mismatch", "match", "match", "match"]);
-    expect(hasMismatch(checks)).toBe(true);
+    expect(checks.map((c) => c.status)).toEqual(ALL_MATCH);
+    // The same card with another field wrong is still rejected, name included.
+    expect(compareCard(read({ associationName: "SANTOS OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION", businessType: "FISH" }), WRAPPED)[1].status).toBe(
+      "mismatch",
+    );
   });
 
-  it("a missing surname is a name mismatch", () => {
-    expect(statuses(read({ associationName: "OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION" }))).toEqual([
-      "match",
-      "mismatch",
-      "match",
-      "match",
-      "match",
-    ]);
+  it("a missing surname is 2 of 3 name words: accepted by the 50% rule", () => {
+    expect(statuses(read({ associationName: "OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION" }))).toEqual(ALL_MATCH);
   });
 
   it("a different association with the wrapped name is still an association mismatch", () => {
@@ -370,21 +374,23 @@ describe("compareCard: words moved across the name / association / business type
 
   // Security (review cycle 1): a re-split may only move words that belong to the record field they
   // move into. Each case below was rejected by the per-field check and must stay rejected.
-  it("an extra word printed before the business type is not hidden in the association", () => {
+  // card-field-partial-match: an extra or junk word next to the record's own words is ignored (all of
+  // the record's words are read, well over 50%), so these now match.
+  it("an extra word printed before the business type is ignored (card-field-partial-match)", () => {
     const checks = compareCard(read({ fullName: WRAPPED.fullName, associationName: WRAPPED.associationName, businessType: "FISH BANANA CUE" }), WRAPPED);
-    expect(checks.map((c) => c.status)).toEqual(["match", "match", "match", "mismatch", "match"]);
+    expect(checks.map((c) => c.status)).toEqual(ALL_MATCH);
   });
 
-  it("a junk word before the business type is still a business type mismatch", () => {
-    expect(statuses(read({ businessType: "XY BANANA CUE" }))).toEqual(["match", "match", "match", "mismatch", "match"]);
+  it("a junk word before the business type is ignored (card-field-partial-match)", () => {
+    expect(statuses(read({ businessType: "XY BANANA CUE" }))).toEqual(ALL_MATCH);
   });
 
-  it("a junk word before a short association is not hidden in the name", () => {
+  it("a junk word before a short association is ignored (card-field-partial-match)", () => {
     const record = { ...WRAPPED, associationName: "SAMPLE GUILD" };
     const card = read({ fullName: WRAPPED.fullName, associationName: "QZ SAMPLE GUILD" });
-    expect(statuses(card, record)).toEqual(["match", "match", "mismatch", "match", "match"]);
-    // Also with the wrapped name moved at the same time.
-    expect(statuses(read({ associationName: "GALLARDO QZ SAMPLE GUILD" }), record)).toEqual(["match", "match", "mismatch", "match", "match"]);
+    expect(statuses(card, record)).toEqual(ALL_MATCH);
+    // Also with the wrapped name moved at the same time: the name passes at 50% (2 of 3 words).
+    expect(statuses(read({ associationName: "GALLARDO QZ SAMPLE GUILD" }), record)).toEqual(ALL_MATCH);
   });
 
   it.each(["FISH", "FRUITS"])("a business type %j printed for a record without one is a mismatch", (businessType) => {
@@ -409,14 +415,12 @@ describe("compareCard: words moved across the name / association / business type
     ]);
   });
 
-  it("a record word moved across a boundary twice (duplicated) is not absorbed", () => {
-    expect(statuses(read({ fullName: "MARIA VICTORIA F.", associationName: "F. GALLARDO OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION" }))).toEqual([
-      "match",
-      "mismatch",
-      "mismatch",
-      "match",
-      "match",
-    ]);
+  it("a record word moved across a boundary twice (duplicated) matches at 50% / 50% (card-field-partial-match)", () => {
+    // The association holds all its own words (the extra "F. GALLARDO" is ignored); the name then has
+    // 2 of its 3 long words (MARIA, VICTORIA), which passes the 50% rule.
+    expect(statuses(read({ fullName: "MARIA VICTORIA F.", associationName: "F. GALLARDO OSMENA SANCIANGKO UNITED VENDORS ASSOCIATION" }))).toEqual(
+      ALL_MATCH,
+    );
   });
 
   it("a long record is compared within bounded time", () => {
@@ -435,18 +439,23 @@ describe("compareCard: words moved across the name / association / business type
 });
 
 describe("decidePass with a wrapped name (regression)", () => {
-  it("the name's second line read with the association is valid, not id-mismatch; another surname is id-mismatch", async () => {
+  it("the name's second line read with the association is valid, not id-mismatch; another person's name is id-mismatch", async () => {
     const doc = vendor({ fullName: "TESTVENDOR ALPHA B. SAMPLECRUZ" });
     const card = { ...CLEAN_CARD, fullName: "TESTVENDOR ALPHA B.", associationName: "SAMPLECRUZ TEST VENDORS ASSOCIATION" };
     const d = await decide(doc, card, doc.qrToken!);
     expect(d.status).toBe("valid");
     expect(d.fieldChecks?.every((c) => c.status === "match")).toBe(true);
+    // card-field-partial-match: an extra business word is ignored (both record words read).
     const extra = await decide(doc, { ...card, businessType: "FISH DRY GOODS" }, doc.qrToken!);
-    expect(extra.status).toBe("id-mismatch");
-    expect(extra.fieldChecks?.find((c) => c.field === "businessType")?.status).toBe("mismatch");
+    expect(extra.status).toBe("valid");
+    // A different surname read on the second line: the association still passes (3 of 3 of its words),
+    // and the name read has 2 of its 3 long words, which the 50% rule accepts.
     const other = await decide(doc, { ...card, associationName: "OTHERSURNAME TEST VENDORS ASSOCIATION" }, doc.qrToken!);
-    expect(other.status).toBe("id-mismatch");
-    expect(other.fieldChecks?.find((c) => c.field === "fullName")?.status).toBe("mismatch");
+    expect(other.status).toBe("valid");
+    // A different person's name is still id-mismatch.
+    const stranger = await decide(doc, { ...card, fullName: "RANDOLF OMALSA DINIAY", associationName: "TEST VENDORS ASSOCIATION" }, doc.qrToken!);
+    expect(stranger.status).toBe("id-mismatch");
+    expect(stranger.fieldChecks?.find((c) => c.field === "fullName")?.status).toBe("mismatch");
   });
 });
 
@@ -543,7 +552,8 @@ describe("compareCard: the record's photo-box initials are ignored (scan-report-
     expect(
       textStatusesOf({ ...base, fullName: "JUAN DELA CRUZ", associationName: "JR PLAZA SUGBO VENDORS ASSOCIATION" }, record),
     ).toEqual(["match", "match", "match"]);
-    expect(textStatusesOf({ ...base, fullName: "JUAN DELA CRUZ" }, record)[0]).toBe("mismatch");
+    // 3 of 3 name words (JR is too short to count): accepted by the 50% rule.
+    expect(textStatusesOf({ ...base, fullName: "JUAN DELA CRUZ" }, record)[0]).toBe("match");
   });
 
   // Fix cycle 2, D7: the app now keeps a generational suffix line after the name. These are the exact
@@ -566,11 +576,11 @@ describe("compareCard: the record's photo-box initials are ignored (scan-report-
       expect(textStatusesOf(card, record)).toEqual(["match", "match", "match"]);
     });
 
-    it("\"SANTIAGO RAMOS SR\" with its suffix read matches; the suffix missing still mismatches", () => {
+    it("\"SANTIAGO RAMOS SR\" matches with or without its suffix read (50% rule)", () => {
       const record: CardRecord = { ...JOEL, fullName: "SANTIAGO RAMOS SR", businessType: "RICE" };
       const base = { vendorId: OTHER_ID, associationName: ASSOC, businessType: "RICE" };
       expect(textStatusesOf({ ...base, fullName: "SANTIAGO RAMOS SR" }, record)).toEqual(["match", "match", "match"]);
-      expect(textStatusesOf({ ...base, fullName: "SANTIAGO RAMOS" }, record)[0]).toBe("mismatch");
+      expect(textStatusesOf({ ...base, fullName: "SANTIAGO RAMOS" }, record)[0]).toBe("match");
     });
   });
 
@@ -658,6 +668,9 @@ describe("compareCard: the owner's words match in any text slot (verifier-any-fi
     ["p: extra junk letter", [NAME, `${ASSOC} X`, BUSINESS], [M, M, M]],
     ["p: extra junk word", [NAME, `${ASSOC} QZQZ`, BUSINESS], [M, M, M]],
     ["q: only the association read, with a foreign word", [undefined, `${ASSOC} QZQZ`, undefined], [U, M, U]],
+    // 50% name rule: every other field agrees, so a missing name word or an extra word is accepted.
+    ["d: business type read twice", [`${BUSINESS} ${NAME}`, ASSOC, BUSINESS], [M, M, M]],
+    ["q: surname missing, business type unread", ["MARIA VICTORIA F.", ASSOC, undefined], [M, M, U]],
   ];
 
   it.each(tolerated)("%s → still accepted by the per-field comparison", (_, slots, expected, record) => {
@@ -666,14 +679,10 @@ describe("compareCard: the owner's words match in any text slot (verifier-any-fi
 
   // `null` = only that a read field mismatches is fixed, not which one.
   const rejected: Case[] = [
-    ["d: business type read twice", [`${BUSINESS} ${NAME}`, ASSOC, BUSINESS], null],
-    ["k: words joined across two fields", ["MARIA VICTORIA F.", "GALLARDOOSMENA SANCIANGKO UNITED VENDORS ASSOCIATION", BUSINESS], null],
     ["k: four words read as one", ["JUANDELACRUZ", ASSOC, BUSINESS], [X, M, M], named("JUAN DE LA CRUZ")],
     ["l: a different word of the same length", ["JUAN REYNA", ASSOC, BUSINESS], [X, M, M], named("JUAN REYES")],
     ["n: another vendor's name", ["SAMPLEVENDOR, BRAVO C.", ASSOC, BUSINESS], [X, M, M]],
     ["n: another vendor's name in the association slot", [BUSINESS, `SAMPLEVENDOR BRAVO C. ${ASSOC}`, undefined], null],
-    ["o: missing association word", [NAME, "OSMENA SANCIANGKO VENDORS ASSOCIATION", BUSINESS], [M, X, M]],
-    ["q: surname missing, business type unread", ["MARIA VICTORIA F.", ASSOC, undefined], [X, M, U]],
     // The name is in the wrong slot, so only the word check could accept these: they pin its limits.
     ["f: wrong slot, two edits in a 4-letter word", [BUSINESS, `JAUN DELA CRUZ ${ASSOC}`, undefined], null, named("JUAN DELA CRUZ")],
     ["g: wrong slot, one typo in a 3-letter word", ["BANANA CUF", `${NAME} ${ASSOC}`, undefined], null],
@@ -690,6 +699,15 @@ describe("compareCard: the owner's words match in any text slot (verifier-any-fi
     const statuses = text(slots, record);
     if (expected) expect(statuses).toEqual(expected);
     expect(statuses).toContain("mismatch");
+  });
+
+  // card-field-partial-match: with the vendor ID matching, the association and business type pass at
+  // 50% of their words, and then the name at 50%, so these former rejections now match.
+  it.each<Case>([
+    ["k: words joined across two fields", ["MARIA VICTORIA F.", "GALLARDOOSMENA SANCIANGKO UNITED VENDORS ASSOCIATION", BUSINESS], [M, M, M]],
+    ["o: missing association word", [NAME, "OSMENA SANCIANGKO VENDORS ASSOCIATION", BUSINESS], [M, M, M]],
+  ])("%s → matches at 50% (card-field-partial-match)", (_, slots, expected) => {
+    expect(text(slots)).toEqual(expected);
   });
 
   it("u: a text field that the per-field comparison matches is never a mismatch (a card that passed still passes)", () => {
@@ -732,11 +750,15 @@ describe("compareCard: the owner's words match in any text slot (verifier-any-fi
     expect(text(["PEARL", `BRAVO CHARLIE ${ASSOC}`, "BC"], record)).toContain("mismatch");
   });
 
-  it("t: the vendor ID and the expiry date stay strict when the text matches", () => {
+  it("t: the vendor ID stays strict, and the expiry date outside the day tolerance, when the text matches", () => {
     const moved = card(["MARIA VICTORIA F.", `${ASSOC} GALLARDO`, BUSINESS]);
     const statuses = (patch: Partial<PrintedCard>) => compareCard({ ...moved, ...patch }, RECORD).map((c) => c.status);
     expect(statuses({ vendorId: OTHER_ID })).toEqual([X, M, M, M, M]);
-    expect(statuses({ expiryDate: "2027-11-25" })).toEqual([M, M, M, M, X]);
+    // An earlier day or another tens digit stays a mismatch; a later day with the same tens digit is
+    // an OCR slip in the last digit (card-expiry-day-tolerance).
+    expect(statuses({ expiryDate: "2027-11-23" })).toEqual([M, M, M, M, X]);
+    expect(statuses({ expiryDate: "2027-11-14" })).toEqual([M, M, M, M, X]);
+    expect(statuses({ expiryDate: "2027-11-25" })).toEqual([M, M, M, M, M]);
   });
 
   it("v: a read over the word limit keeps the per-field result", () => {
@@ -750,7 +772,8 @@ describe("compareCard: the owner's words match in any text slot (verifier-any-fi
 
   it("v: 40 short words are compared within bounded time", () => {
     const many = (count: number, letter: string) =>
-      Array.from({ length: count }, (_, i) => `${letter}${String(i).padStart(3, "0")}`).join(" ");
+      Array.from({ length: count }, (_, i) => `${letter}${letter}${String(i).padStart(3, "0")}`).join(" ");
+    // Two-letter prefixes: one OCR typo (distance 1) must not make "XX000" a "BB000".
     const record = { ...RECORD, fullName: many(5, "A"), associationName: many(12, "B"), businessType: many(5, "C") };
     const compare = () => compareCard(card([many(13, "X"), many(13, "Y"), many(14, "Z")]), record);
     expect(fastestCpuMs(100, compare)).toBeLessThan(100);
@@ -790,12 +813,14 @@ describe("compareCard: a stray lower-case fragment before the text is ignored (r
     expect(statuses("br BONJOVI P. SANTOS")[1]).toBe("mismatch");
   });
 
-  it("an upper-case first word, a longer word and a trailing suffix are not ignored", () => {
+  it("other extra words around a fully read name are accepted by the 50% rule", () => {
     const ana: CardRecord = { ...BONJOVI, fullName: "ANA CRUZ" };
     expect(statuses("br ANA CRUZ", ana)).toEqual(ALL);
-    expect(statuses("MA ANA CRUZ", ana)[1]).toBe("mismatch");
-    expect(statuses("bro ANA CRUZ", ana)[1]).toBe("mismatch");
-    expect(statuses("ANA CRUZ jr", ana)[1]).toBe("mismatch");
+    expect(statuses("MA ANA CRUZ", ana)).toEqual(ALL);
+    expect(statuses("bro ANA CRUZ", ana)).toEqual(ALL);
+    expect(statuses("ANA CRUZ jr", ana)).toEqual(ALL);
+    // Only one of the two name words: still a mismatch.
+    expect(statuses("MA ANA SANTOS", ana)[1]).toBe("mismatch");
   });
 
   it("a real first word read in lower case still matches", () => {
@@ -810,5 +835,422 @@ describe("decidePass with the name read in the association slot (verifier-any-fi
     expect((await decide(vendor(), card)).status).toBe("valid");
     const junk = await decide(vendor(), { ...card, associationName: `${card.associationName} QZQZ` });
     expect(junk).toMatchObject({ status: "id-mismatch", ownerStatus: "valid" });
+  });
+});
+
+describe("compareCard: a name mostly read is a match when everything else matches (50% of the registered words)", () => {
+  const record = () => vendor({ fullName: "SAMPLEDAO, TESTMAD KORANA", fullNameKey: "sampledao, testmad korana" });
+  const card = (fullName: string, patch: Partial<PrintedCard> = {}): PrintedCard => ({
+    vendorId: QR_ID,
+    fullName,
+    associationName: "TEST VENDORS ASSOCIATION",
+    businessType: "DRY GOODS",
+    expiryDate: "2027-11-24",
+    ...patch,
+  });
+  const nameStatus = (printed: PrintedCard) => compareCard(printed, record()).find((c) => c.field === "fullName")?.status;
+
+  it("a stray word plus 2 of 3 registered words matches (regression: 'bila' read from the background)", () => {
+    expect(nameStatus(card("bila SAMPLEDAO, TESTMAD"))).toBe("match");
+    expect(hasMismatch(compareCard(card("bila SAMPLEDAO, TESTMAD"), record()))).toBe(false);
+  });
+
+  it("2 of 3 words in another order, or with one OCR typo, matches", () => {
+    expect(nameStatus(card("TESTMAD KORANA"))).toBe("match");
+    expect(nameStatus(card("SAMPLEDA0, TESTMAD"))).toBe("match");
+  });
+
+  it("a different person's name is still a mismatch", () => {
+    expect(nameStatus(card("RANDOM PERSONA DIFFERENTE"))).toBe("mismatch");
+  });
+
+  it("only 1 of 3 registered words is a mismatch", () => {
+    expect(nameStatus(card("SAMPLEDAO, OTHERNAME PERSON"))).toBe("mismatch");
+  });
+
+  it("does not apply when another field mismatches or the vendor ID differs", () => {
+    expect(nameStatus(card("bila SAMPLEDAO, TESTMAD", { businessType: "FISH" }))).toBe("mismatch");
+    expect(nameStatus(card("bila SAMPLEDAO, TESTMAD", { expiryDate: "2028-01-01" }))).toBe("mismatch");
+    expect(nameStatus(card("bila SAMPLEDAO, TESTMAD", { vendorId: "CEB-VND-2026-0001" }))).toBe("mismatch");
+  });
+
+  it("a two-word registered name needs both words", () => {
+    const two = vendor({ fullName: "SAMPLEDAO TESTMAD", fullNameKey: "sampledao testmad" });
+    expect(compareCard(card("SAMPLEDAO OTHER"), two).find((c) => c.field === "fullName")?.status).toBe("mismatch");
+    expect(compareCard(card("bila SAMPLEDAO TESTMAD"), two).find((c) => c.field === "fullName")?.status).toBe("match");
+  });
+});
+
+describe("compareCard: association and business type pass at 50% of their words (card-field-partial-match)", () => {
+  const RECORD50: CardRecord = {
+    id: OTHER_ID,
+    fullName: "SAMPLEDAO, TESTMAD KORANA",
+    associationName: "PLAZA SUGBO VENDORS ASSOCIATION",
+    businessType: "DRY GOODS",
+    expiryDate: "2027-12-02",
+  };
+  const read50 = (patch: Partial<PrintedCard>): PrintedCard => ({
+    vendorId: OTHER_ID,
+    fullName: RECORD50.fullName,
+    associationName: RECORD50.associationName,
+    businessType: RECORD50.businessType,
+    expiryDate: RECORD50.expiryDate,
+    ...patch,
+  });
+  const status = (card: PrintedCard, field: CardField, record: CardRecord = RECORD50) =>
+    compareCard(card, record).find((c) => c.field === field)?.status;
+
+  it("AC1: 2 of 4 association words read → match", () => {
+    expect(fieldMostlyMatches("PLAZA SUGBO", RECORD50.associationName!)).toBe(true);
+    expect(status(read50({ associationName: "PLAZA SUGBO" }), "associationName")).toBe("match");
+    expect(hasMismatch(compareCard(read50({ associationName: "PLAZA SUGBO" }), RECORD50))).toBe(false);
+  });
+
+  it("AC2: 1 of 2 business type words read → match; a one-word business type needs that word", () => {
+    expect(status(read50({ businessType: "DRY" }), "businessType")).toBe("match");
+    expect(status(read50({ businessType: "GOODS" }), "businessType")).toBe("match");
+    const fish = { ...RECORD50, businessType: "FISH" };
+    expect(status(read50({ businessType: "FISH" }), "businessType", fish)).toBe("match");
+    expect(status(read50({ businessType: "MEAT" }), "businessType", fish)).toBe("mismatch");
+  });
+
+  it("AC3: under 50%, or no shared word → mismatch", () => {
+    expect(fieldMostlyMatches("PLAZA", RECORD50.associationName!)).toBe(false);
+    expect(status(read50({ associationName: "PLAZA" }), "associationName")).toBe("mismatch");
+    expect(status(read50({ associationName: "CARBON MARKET GUILD" }), "associationName")).toBe("mismatch");
+    expect(status(read50({ businessType: "FRESH FISH" }), "businessType")).toBe("mismatch");
+    // Short words (under 3 letters) never count.
+    expect(fieldMostlyMatches("OF", "OF")).toBe(false);
+  });
+
+  it("AC4: another vendor ID keeps the strict comparison", () => {
+    const card = { ...read50({ associationName: "PLAZA SUGBO", businessType: "DRY" }), vendorId: "CEB-VND-2026-0001" };
+    const checks = compareCard(card, RECORD50);
+    expect(checks.find((c) => c.field === "vendorId")?.status).toBe("mismatch");
+    expect(checks.find((c) => c.field === "associationName")?.status).toBe("mismatch");
+    expect(checks.find((c) => c.field === "businessType")?.status).toBe("mismatch");
+  });
+
+  it("AC5: another person's name still mismatches; the expiry date stays exact", () => {
+    const fake = compareCard(read50({ fullName: "RANDOLF OMALSA DINI-AY", associationName: "PLAZA SUGBO" }), RECORD50);
+    expect(fake.find((c) => c.field === "fullName")?.status).toBe("mismatch");
+    expect(fake.find((c) => c.field === "associationName")?.status).toBe("match");
+    const expired = compareCard(read50({ expiryDate: "2026-12-02", businessType: "DRY" }), RECORD50);
+    expect(expired.find((c) => c.field === "expiryDate")?.status).toBe("mismatch");
+    // The name's 50% rule still applies once the association passes at 50%.
+    const wrapped = compareCard(read50({ fullName: "bila SAMPLEDAO, TESTMAD", associationName: "PLAZA SUGBO" }), RECORD50);
+    expect(hasMismatch(wrapped)).toBe(false);
+  });
+});
+
+describe("compareCard: an empty business type is printed as TYPE OF BUSINESS (card-field-partial-match)", () => {
+  const card = (businessType: string | undefined): PrintedCard => ({ ...CLEAN_CARD, businessType });
+  const status = (checks: ReturnType<typeof compareCard>) => checks.find((c) => c.field === "businessType")?.status;
+  const record = (businessType: string | undefined): CardRecord => ({
+    id: QR_ID,
+    fullName: CLEAN_CARD.fullName!,
+    associationName: CLEAN_CARD.associationName,
+    businessType,
+    expiryDate: CLEAN_CARD.expiryDate!,
+  });
+
+  it("matches the portal's placeholder text", () => {
+    expect(BUSINESS_TYPE_PLACEHOLDER).toBe("TYPE OF BUSINESS");
+  });
+
+  it.each([undefined, "", "   "])("a record with business type %j matches a card printed with TYPE OF BUSINESS", (businessType) => {
+    const checks = compareCard(card("TYPE OF BUSINESS"), record(businessType));
+    expect(status(checks)).toBe("match");
+    expect(hasMismatch(checks)).toBe(false);
+  });
+
+  it("tolerates OCR misreads and a partial read of the placeholder", () => {
+    expect(status(compareCard(card("TYPE 0F BUSlNESS"), record(undefined)))).toBe("match");
+    expect(status(compareCard(card("BUSINESS"), record(undefined)))).toBe("match");
+  });
+
+  it("a real business type printed for a record without one is still a mismatch", () => {
+    expect(status(compareCard(card("FISH"), record(undefined)))).toBe("mismatch");
+  });
+
+  it("the placeholder printed for a record that has a business type is a mismatch", () => {
+    expect(status(compareCard(card("TYPE OF BUSINESS"), record("DRY GOODS")))).toBe("mismatch");
+  });
+
+  it("decidePass: an imported vendor with no business type scans as valid", async () => {
+    const doc = vendor({ businessType: "" });
+    const d = await decide(doc, card("TYPE OF BUSINESS"), doc.qrToken!);
+    expect(d.status).toBe("valid");
+  });
+});
+
+describe("compareCard: the association's tail sent as the business type by older Verifier APKs (verifier-business-type-before-mayor)", () => {
+  const RECORD_K: CardRecord = {
+    id: QR_ID,
+    fullName: "ALPHA B. TESTVENDOR",
+    associationName: "SAMPLE UNITED VENDORS and PHOTOGRAPHERS ASSOCIATION",
+    businessType: "KEYCHAIN",
+    expiryDate: "2027-12-08",
+  };
+  const read = (patch: Partial<PrintedCard>): PrintedCard => ({
+    vendorId: QR_ID,
+    fullName: RECORD_K.fullName,
+    associationName: "SAMPLE UNITED VENDORS and PHOTOGRAPHERS",
+    businessType: "ASSOCIATION",
+    expiryDate: RECORD_K.expiryDate,
+    ...patch,
+  });
+  const status = (card: PrintedCard, field: CardField, record: CardRecord = RECORD_K) =>
+    compareCard(card, record).find((c) => c.field === field)?.status;
+
+  it("the association's last word read as the business type → business type unread, not a mismatch", () => {
+    const checks = compareCard(read({}), RECORD_K);
+    expect(status(read({}), "businessType")).toBe("unread");
+    expect(status(read({}), "associationName")).toBe("match");
+    expect(hasMismatch(checks)).toBe(false);
+    expect(status(read({ associationName: "SAMPLE UNITED VENDORS", businessType: "PHOTOGRAPHERS ASSOCIATION" }), "businessType")).toBe("unread");
+  });
+
+  it("decidePass: such a scan is valid", async () => {
+    const doc = vendor({ fullName: RECORD_K.fullName, fullNameKey: "alpha b. testvendor", associationName: RECORD_K.associationName, businessType: RECORD_K.businessType }, RECORD_K.expiryDate);
+    const d = await decide(doc, read({}), doc.qrToken!);
+    expect(d.status).toBe("valid");
+  });
+
+  it("still a mismatch: another business type, words not at the association's end, another vendor ID, or the association not matching", () => {
+    expect(status(read({ businessType: "FISH" }), "businessType")).toBe("mismatch");
+    expect(status(read({ businessType: "UNITED" }), "businessType")).toBe("mismatch");
+    expect(status(read({ vendorId: "CEB-VND-2026-0001" }), "businessType")).toBe("mismatch");
+    expect(status(read({ associationName: "CARBON MARKET GUILD" }), "businessType")).toBe("mismatch");
+  });
+
+  it("the real business type read normally still matches", () => {
+    expect(status(read({ associationName: RECORD_K.associationName, businessType: "KEYCHAIN" }), "businessType")).toBe("match");
+  });
+});
+
+describe("dashed association code and name (AC8)", () => {
+  const dashed = vendor({
+    associationCode: "SAVE-A",
+    associationName: "SIDEWALK AREA VENDORS EMPOWERMENT - ASSOCIATION",
+  });
+
+  it("matches when OCR reads the name with or without the dash", () => {
+    for (const associationName of [
+      "SIDEWALK AREA VENDORS EMPOWERMENT - ASSOCIATION",
+      "SIDEWALK AREA VENDORS EMPOWERMENT ASSOCIATION",
+      "SIDEWALK AREA VENDORS EMPOWERMENT—ASSOCIATION",
+    ]) {
+      const checks = compareCard({ ...CLEAN_CARD, associationName }, dashed);
+      expect(checks.find((c) => c.field === "associationName")?.status).toBe("match");
+      expect(hasMismatch(checks)).toBe(false);
+    }
+  });
+
+  it("the dash is neutral after normalization; a different association still mismatches", () => {
+    expect(normalizeCardText("SAVE-A")).toBe(normalizeCardText("SAVE A"));
+    expect(textMatches("(SAVE-A) SIDEWALK AREA VENDORS EMPOWERMENT", "SIDEWALK AREA VENDORS EMPOWERMENT - ASSOCIATION")).toBe(
+      textMatches("(SAVE A) SIDEWALK AREA VENDORS EMPOWERMENT", "SIDEWALK AREA VENDORS EMPOWERMENT - ASSOCIATION"),
+    );
+    const checks = compareCard({ ...CLEAN_CARD, associationName: "SAMPLE SELLERS GUILD" }, dashed);
+    expect(checks.find((c) => c.field === "associationName")?.status).toBe("mismatch");
+  });
+});
+
+describe("compareCard: a read that stopped after the name's wrapped tail (card-name-tail-truncated-read)", () => {
+  const RECORD_J: CardRecord = {
+    id: QR_ID,
+    fullName: "JAKOSALEM, ISIDRA BALDIVING",
+    associationName: "PVO",
+    businessType: "",
+    expiryDate: "2027-12-13",
+  };
+  // What the phone sent: only the top of the card was read (no business type, no Valid Until).
+  const read = (patch: Partial<PrintedCard> = {}): PrintedCard => ({
+    vendorId: QR_ID,
+    fullName: "JAKOSALEM, ISIDRA",
+    associationName: "BALDIVING",
+    ...patch,
+  });
+  const status = (card: PrintedCard, field: CardField, record: CardRecord = RECORD_J) =>
+    compareCard(card, record).find((c) => c.field === field)?.status;
+
+  it("AC1: the name's tail sent as the association → name match, association unread, no mismatch", () => {
+    const checks = compareCard(read(), RECORD_J);
+    expect(status(read(), "fullName")).toBe("match");
+    expect(status(read(), "associationName")).toBe("unread");
+    expect(status(read(), "businessType")).toBe("unread");
+    expect(status(read(), "expiryDate")).toBe("unread");
+    expect(hasMismatch(checks)).toBe(false);
+    // With the expiry read too.
+    expect(hasMismatch(compareCard(read({ expiryDate: "2027-12-13" }), RECORD_J))).toBe(false);
+    // An OCR slip in the tail word is tolerated like any other word.
+    expect(status(read({ associationName: "BALDIV1NG" }), "fullName")).toBe("match");
+    // The photo-box initials read before the name are ignored first (stripRecordInitials).
+    expect(status(read({ fullName: "JB JAKOSALEM, ISIDRA" }), "fullName")).toBe("match");
+    expect(status(read({ fullName: "JB JAKOSALEM, ISIDRA" }), "associationName")).toBe("unread");
+    // Initials at the start of the association slot: only stripped first are its words the name's own.
+    expect(status(read({ associationName: "JB BALDIVING" }), "fullName")).toBe("match");
+    expect(status(read({ associationName: "JB BALDIVING" }), "associationName")).toBe("unread");
+  });
+
+  it("AC1: decidePass: such a scan is valid", async () => {
+    const doc = vendor(
+      { fullName: RECORD_J.fullName, fullNameKey: "jakosalem, isidra baldiving", associationName: "PVO", businessType: "" },
+      RECORD_J.expiryDate,
+    );
+    const d = await decide(doc, read(), doc.qrToken!);
+    expect(d.status).toBe("valid");
+  });
+
+  it("AC2: still a mismatch when the association is not the name's missing words, or the read did not stop there", () => {
+    // The real association read while the name is cut short: judged as before (association match;
+    // the name passes on the existing 50% rule), not by this rule.
+    expect(status(read({ associationName: "PVO" }), "associationName")).toBe("match");
+    // A word that is not the record name's.
+    expect(status(read({ associationName: "SANTOS" }), "associationName")).toBe("mismatch");
+    // A business type was also read: the read went past the association.
+    expect(status(read({ businessType: "DRY GOODS" }), "associationName")).toBe("mismatch");
+    // Another vendor ID.
+    expect(status(read({ vendorId: "CEB-VND-2026-0001" }), "associationName")).toBe("mismatch");
+    // Another person's name, even with this vendor's tail word.
+    expect(status(read({ fullName: "REYES, MARIA" }), "fullName")).toBe("mismatch");
+    // The tail word of a name that does not have it.
+    const other = { ...RECORD_J, fullName: "JAKOSALEM, ISIDRA" };
+    expect(status(read(), "associationName", other)).toBe("mismatch");
+  });
+
+  it("the full read of this card still matches every field (re-split and the business-type placeholder)", () => {
+    const full = { expiryDate: "2027-12-13", businessType: BUSINESS_TYPE_PLACEHOLDER };
+    expect(hasMismatch(compareCard(read({ ...full, associationName: "BALDIVING PVO" }), RECORD_J))).toBe(false);
+    expect(hasMismatch(compareCard(read({ ...full, fullName: RECORD_J.fullName, associationName: "PVO" }), RECORD_J))).toBe(false);
+    expect(status(read({ ...full, fullName: RECORD_J.fullName, associationName: "PVO" }), "associationName")).toBe("match");
+  });
+});
+
+describe("compareCard: stray digits OCR stuck to an association or business word (card-field-stray-digits)", () => {
+  const RECORD_P: CardRecord = {
+    id: QR_ID,
+    fullName: "JAKOSALEM, ISIDRA BALDIVING",
+    associationName: "PVO",
+    businessType: "",
+    expiryDate: "2027-12-13",
+  };
+  const read = (patch: Partial<PrintedCard> = {}): PrintedCard => ({
+    vendorId: QR_ID,
+    fullName: "JAKOSALEM, ISIDRA",
+    associationName: "BALDIVING PVO4",
+    businessType: BUSINESS_TYPE_PLACEHOLDER,
+    expiryDate: "2027-12-13",
+    ...patch,
+  });
+  const status = (card: PrintedCard, field: CardField, record: CardRecord = RECORD_P) =>
+    compareCard(card, record).find((c) => c.field === field)?.status;
+
+  it("AC1: 'BALDIVING PVO4' for association PVO passes, and the whole card has no mismatch", () => {
+    expect(status(read(), "associationName")).toBe("match");
+    expect(status(read(), "fullName")).toBe("match");
+    expect(hasMismatch(compareCard(read(), RECORD_P))).toBe(false);
+    expect(status(read({ associationName: "PVO4" }), "associationName")).toBe("match");
+    expect(status(read({ associationName: "4PVO" }), "associationName")).toBe("match");
+    expect(status(read({ associationName: "PVO12" }), "associationName")).toBe("match");
+  });
+
+  it("AC1: decidePass: such a scan is valid", async () => {
+    const doc = vendor(
+      { fullName: RECORD_P.fullName, fullNameKey: "jakosalem, isidra baldiving", associationName: "PVO", businessType: "" },
+      RECORD_P.expiryDate,
+    );
+    const d = await decide(doc, read(), doc.qrToken!);
+    expect(d.status).toBe("valid");
+  });
+
+  it("AC2: still a mismatch: another word, too many digits, digits inside the word, another vendor ID", () => {
+    expect(status(read({ associationName: "ABC4" }), "associationName")).toBe("mismatch");
+    expect(status(read({ associationName: "PVO123" }), "associationName")).toBe("mismatch");
+    expect(status(read({ associationName: "P4VO" }), "associationName")).toBe("mismatch");
+    // More than 2 stray digits in total, split over both ends.
+    expect(status(read({ associationName: "12PVO34" }), "associationName")).toBe("mismatch");
+    expect(status(read({ associationName: "4PVO4" }), "associationName")).toBe("match");
+    // The new tolerance never takes a word an exact pairing needs (two passes).
+    expect(fieldMostlyMatches("PVO4 PVO", "PVO PVO4 XYZ")).toBe(true);
+    expect(status(read({ vendorId: "CEB-VND-2026-0001" }), "associationName")).toBe("mismatch");
+  });
+
+  it("AC3: a registered word with digits is compared as before", () => {
+    const zone = { ...RECORD_P, associationName: "ZONE4 VENDORS" };
+    expect(fieldMostlyMatches("ZONE VENDORS", zone.associationName)).toBe(true); // VENDORS alone is 50%
+    expect(fieldMostlyMatches("ZONE4", zone.associationName)).toBe(true);
+  });
+
+  it("the business type gets the same tolerance", () => {
+    const rec = { ...RECORD_P, businessType: "DRY GOODS" };
+    expect(status(read({ associationName: "PVO", businessType: "DRY GOODS7" }), "businessType", rec)).toBe("match");
+  });
+});
+
+describe("compareCard: an OCR slip in the expiry day's last digit (card-expiry-day-tolerance)", () => {
+  const RECORD_E: CardRecord = {
+    id: QR_ID,
+    fullName: "JAKOSALEM, ISIDRA BALDIVING",
+    associationName: "PVO",
+    businessType: "",
+    expiryDate: "2027-12-13",
+  };
+  const read = (expiryDate: string, patch: Partial<PrintedCard> = {}): PrintedCard => ({
+    vendorId: QR_ID,
+    fullName: RECORD_E.fullName,
+    associationName: "PVO",
+    businessType: BUSINESS_TYPE_PLACEHOLDER,
+    expiryDate,
+    ...patch,
+  });
+  const expiry = (card: PrintedCard, record: CardRecord = RECORD_E) =>
+    compareCard(card, record).find((c) => c.field === "expiryDate")?.status;
+
+  it("AC1: Dec 19 read for Dec 13 (same month, year and tens digit, day not earlier) passes", () => {
+    expect(expiry(read("2027-12-19"))).toBe("match");
+    expect(hasMismatch(compareCard(read("2027-12-19"), RECORD_E))).toBe(false);
+    expect(expiry(read("2027-12-13"))).toBe("match");
+    expect(expiryMostlyMatches("2027-12-10", "2027-12-10")).toBe(true);
+    expect(expiryMostlyMatches("2027-12-09", "2027-12-03")).toBe(true);
+  });
+
+  it("AC1: decidePass: such a scan is valid", async () => {
+    const doc = vendor(
+      { fullName: RECORD_E.fullName, fullNameKey: "jakosalem, isidra baldiving", associationName: "PVO", businessType: "" },
+      RECORD_E.expiryDate,
+    );
+    const d = await decide(doc, read("2027-12-19"), doc.qrToken!);
+    expect(d.status).toBe("valid");
+  });
+
+  it("AC2: still a mismatch: earlier day, other tens digit, month, year or vendor ID", () => {
+    for (const date of ["2027-12-11", "2027-12-23", "2027-12-03", "2027-11-19", "2028-12-19"]) {
+      expect(expiry(read(date))).toBe("mismatch");
+    }
+    expect(expiry(read("2027-12-19", { vendorId: "CEB-VND-2026-0001" }))).toBe("mismatch");
+    expect(expiryMostlyMatches("2027-12-19", "not-a-date")).toBe(false);
+    expect(expiryMostlyMatches("2027-11-31", "2027-11-30")).toBe(false); // not a real date
+  });
+
+  it("AC3: an unread expiry stays unread; the pass status still comes from the record's expiry", async () => {
+    const { expiryDate: _omit, ...noExpiry } = read("2027-12-19");
+    expect(expiry(noExpiry)).toBe("unread");
+    // Record already expired: a printed date inside the tolerance does not make it valid.
+    const doc = vendor({ fullName: RECORD_E.fullName, fullNameKey: "jakosalem, isidra baldiving", associationName: "PVO", businessType: "" }, "2020-12-13");
+    const d = await decide(doc, read("2020-12-19"), doc.qrToken!);
+    expect(d.status).toBe("expired");
+  });
+});
+
+describe("nameMostlyMatches at 50% (name-match-50)", () => {
+  it("2 of 4 registered name words is now enough", () => {
+    expect(NAME_PARTIAL_MATCH_RATIO).toBe(0.5);
+    expect(nameMostlyMatches("SAMPLEDA TESTMARIA", "SAMPLEDA TESTMARIA KORANA VILLAREAL")).toBe(true);
+  });
+  it("still needs at least 2 words, and fewer than half is not enough", () => {
+    expect(nameMostlyMatches("SAMPLEDA", "SAMPLEDA KORANA")).toBe(false);
+    expect(nameMostlyMatches("SAMPLEDA TESTMARIA", "SAMPLEDA TESTMARIA KORANA VILLAREAL BENITEZ")).toBe(false);
   });
 });

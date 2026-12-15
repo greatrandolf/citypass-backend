@@ -71,7 +71,7 @@ describe("parseImportRequest", () => {
       { sheet: "Sheet1", row: 8, reason: UNKNOWN_ASSOCIATION_REASON },
     ]);
     expect(parsed.warnings).toEqual([{ sheet: "Sheet1", row: 7, message: W.contact }]);
-    expect(DUPLICATE_REASON).toBe("A vendor with this name is already registered in this association");
+    expect(DUPLICATE_REASON).toBe("A vendor with the same details is already registered in this association");
   });
 
   it("reads the optional emergency contact columns; rows without them still import", () => {
@@ -91,6 +91,24 @@ describe("parseImportRequest", () => {
     expect(parsed.valid[0].vendor).toMatchObject({ emergencyContactAddress: "TEST LANE", emergencyContactNumber: "09180001111" });
     expect(parsed.valid[2].vendor.emergencyContactNumber).toBeNull();
     expect(parsed.warnings).toEqual([{ sheet: "Sheet1", row: 6, message: W.emergencyContactNumber }]);
+  });
+
+  it("prefers a real association name over a code-only one for a repeated code", () => {
+    const parsed = parseImportRequest(
+      {
+        sourceName: "a.xlsx",
+        associations: [{ code: "TVA", name: "TVA" }, associations[0], { code: "TVA", name: "OTHER NAME" }],
+        rows: [row(4)],
+      },
+      now,
+    );
+    expect(parsed.associations).toEqual([associations[0]]);
+    expect(parsed.valid[0].associationName).toBe("TEST VENDORS ASSOCIATION");
+    const codeOnly = parseImportRequest(
+      { sourceName: "a.xlsx", associations: [{ code: "TVA", name: "TVA" }, { code: "tva", name: "TVA" }], rows: [row(4)] },
+      now,
+    );
+    expect(codeOnly.associations).toEqual([{ code: "TVA", name: "TVA" }]);
   });
 
   it("ignores any client-sent expiry", () => {

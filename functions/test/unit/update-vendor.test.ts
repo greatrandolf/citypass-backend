@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { manilaDate } from "../../src/lib/dates.js";
 import type { VendorDoc } from "../../src/lib/types.js";
 import { VENDOR_FORM_MESSAGES as M } from "../../src/lib/validation.js";
-import { applyVendorPatch, fieldsOf, parseUpdateRequest } from "../../src/vendors/update-vendor.js";
+import * as updateVendorModule from "../../src/vendors/update-vendor.js";
+import { applyVendorPatch, fieldsOf, lockedFieldChanges, parseUpdateRequest } from "../../src/vendors/update-vendor.js";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { toVendorDto } from "../../src/lib/types.js";
 
 // Production behaviour unless a test opts into the emulator mode.
 beforeEach(() => vi.stubEnv("FUNCTIONS_EMULATOR", ""));
@@ -71,6 +75,10 @@ describe("parseUpdateRequest", () => {
 });
 
 describe("applyVendorPatch", () => {
+  it("does not run the duplicate check when no compared detail changed", () => {
+    expect(applyVendorPatch(stored, { expiryDate: "2028-01-01" }, today)).toMatchObject({ ok: true, identityChanged: false, expiryChanged: true });
+  });
+
   it("round-trips the stored vendor as form strings", () => {
     expect(fieldsOf(stored)).toMatchObject({ fullName: "Test Vendor Alpha", sex: "F", birthDate: "", civilStatus: "" });
   });
@@ -85,7 +93,7 @@ describe("applyVendorPatch", () => {
       ok: true,
       vendor: { fullName: "test vendor ALPHA", fullNameKey: "test vendor alpha", contactNumber: "09170005002", civilStatus: "Single" },
       associationChanged: false,
-      identityChanged: false,
+      identityChanged: true,
       expiryChanged: false,
     });
   });
@@ -105,7 +113,7 @@ describe("applyVendorPatch", () => {
     expect(set).toMatchObject({
       ok: true,
       vendor: { emergencyContactName: "Testo Contacta", emergencyContactAddress: "Test Lane 3", emergencyContactNumber: "09180001111" },
-      identityChanged: false,
+      identityChanged: true,
       expiryChanged: false,
     });
     expect(fieldsOf(stored)).toMatchObject({ emergencyContactName: "", emergencyContactAddress: "", emergencyContactNumber: "" });
@@ -172,5 +180,134 @@ describe("applyVendorPatch past expiry", () => {
       ok: false,
       errors: { expiryDate: M.expiryFormat },
     });
+  });
+});
+
+describe("applyVendorPatch: dashed association codes (AC6)", () => {
+  it("accepts save-a (stored as SAVE-A) and rejects SAVE--A and -SAVE", () => {
+    const ok = applyVendorPatch(stored, { associationCode: "save-a" }, today);
+    expect(ok.ok && ok.vendor.associationCode).toBe("SAVE-A");
+    expect(ok.ok && ok.associationChanged).toBe(true);
+    for (const associationCode of ["SAVE--A", "-SAVE"]) {
+      expect(applyVendorPatch(stored, { associationCode }, today)).toEqual({
+        ok: false,
+        errors: { associationCode: M.associationRequired },
+      });
+    }
+  });
+});
+
+/** ci-location-live-view AC1–AC4 [U]: the business address and pin are locked in the portal. */
+describe("lockedFieldChanges (AC1)", () => {
+  const PIN = "10.293400,123.901200";
+  const withPin: VendorDoc = { ...stored, businessAddress: "Test Street", businessLocation: PIN };
+  const ADDRESS = M.businessAddressLocked;
+  const LOCATION = M.businessLocationLocked;
+
+  it("allows a patch that leaves out both keys", () => {
+    expect(lockedFieldChanges(withPin, { fullName: "Other Name" })).toEqual({});
+  });
+
+  it("allows both keys when equal after normalization", () => {
+    expect(lockedFieldChanges(withPin, { businessAddress: "  Test   Street ", businessLocation: "10.2934, 123.9012" })).toEqual({});
+    expect(lockedFieldChanges(withPin, { businessLocation: "10.293400,123.901200" })).toEqual({});
+    for (const businessLocation of [null, "", "  "]) {
+      expect(lockedFieldChanges({ ...stored, businessLocation: null }, { businessLocation })).toEqual({});
+      expect(lockedFieldChanges({ ...stored, businessLocation: "" }, { businessLocation })).toEqual({});
+      expect(lockedFieldChanges(stored, { businessLocation })).toEqual({});
+    }
+    expect(lockedFieldChanges({ ...stored, businessAddress: "" }, { businessAddress: "" })).toEqual({});
+    expect(lockedFieldChanges({ ...stored, businessAddress: "" }, { businessAddress: null })).toEqual({});
+  });
+
+  it("refuses a different address", () => {
+    expect(lockedFieldChanges(withPin, { businessAddress: "Other Street" })).toEqual({ businessAddress: ADDRESS });
+    expect(lockedFieldChanges(withPin, { businessAddress: "" })).toEqual({ businessAddress: ADDRESS });
+  });
+
+  it("refuses a moved, added, removed or malformed pin", () => {
+    expect(lockedFieldChanges(withPin, { businessLocation: "10.300000,123.900000" })).toEqual({ businessLocation: LOCATION });
+    expect(lockedFieldChanges(stored, { businessLocation: PIN })).toEqual({ businessLocation: LOCATION });
+    expect(lockedFieldChanges(withPin, { businessLocation: null })).toEqual({ businessLocation: LOCATION });
+    expect(lockedFieldChanges(withPin, { businessLocation: "" })).toEqual({ businessLocation: LOCATION });
+    expect(lockedFieldChanges(stored, { businessLocation: "garbage" })).toEqual({ businessLocation: LOCATION });
+    expect(lockedFieldChanges(withPin, { businessLocation: "1,1" })).toEqual({ businessLocation: LOCATION });
+  });
+
+  it("reports both keys together", () => {
+    expect(lockedFieldChanges(withPin, { businessAddress: "Elsewhere", businessLocation: null })).toEqual({
+      businessAddress: ADDRESS,
+      businessLocation: LOCATION,
+    });
+  });
+});
+
+describe("applyVendorPatch waives the locked fields (AC2, Q3)", () => {
+  const imported: VendorDoc = { ...stored, businessAddress: "" };
+
+  it("saves a vendor with an empty stored address when the patch leaves it out or sends it unchanged", () => {
+    expect(applyVendorPatch(imported, { businessType: "Fruit" }, today)).toMatchObject({ ok: true, vendor: { businessAddress: "" } });
+    expect(applyVendorPatch(imported, { businessType: "Fruit", businessAddress: "" }, today)).toMatchObject({ ok: true });
+    expect(applyVendorPatch(imported, { businessAddress: null }, today)).toMatchObject({ ok: true });
+  });
+
+  it("keeps a stored legacy pin as stored, and the stored pin normalized", () => {
+    const legacy = applyVendorPatch({ ...stored, businessLocation: "51.5,-0.12" }, { fullName: "Other Name" }, today);
+    expect(legacy).toMatchObject({ ok: true, vendor: { businessLocation: "51.5,-0.12" } });
+    const pinned = applyVendorPatch({ ...stored, businessLocation: "10.293400,123.901200" }, { businessLocation: "10.2934,123.9012" }, today);
+    expect(pinned).toMatchObject({ ok: true, vendor: { businessLocation: "10.293400,123.901200" } });
+  });
+
+  it("still applies the address rules to a value that differs from the stored one", () => {
+    expect(applyVendorPatch(stored, { businessAddress: " " }, today)).toEqual({
+      ok: false,
+      errors: { businessAddress: M.businessAddressRequired },
+    });
+  });
+});
+
+describe("updateVendor no longer clears the verification (AC3)", () => {
+  it("does not export portalLocationChange", () => {
+    expect("portalLocationChange" in updateVendorModule).toBe(false);
+  });
+
+  it("never writes locationVerification or locationHistory (code check)", () => {
+    const source = readFileSync(resolve(__dirname, "../../src/vendors/update-vendor.ts"), "utf8");
+    expect(source).not.toMatch(/locationVerification\s*:/);
+    expect(source).not.toMatch(/COLLECTIONS\.locationHistory/);
+    expect(source).not.toMatch(/historyEntry/);
+  });
+});
+
+describe("parseUpdateRequest keeps the locked keys (AC4)", () => {
+  it("accepts businessAddress and businessLocation, so an older client gets the field error", () => {
+    expect(parseUpdateRequest({ vendorId: VID, patch: { businessAddress: "X", businessLocation: null } }).patch).toEqual({
+      businessAddress: "X",
+      businessLocation: null,
+    });
+  });
+});
+
+describe("toVendorDto location verification", () => {
+  const verifiedAt = Timestamp.fromDate(new Date("2026-12-01T02:00:00Z"));
+  const verification = {
+    method: "on-site" as const,
+    byUid: "inspector1",
+    byName: "Test Inspector",
+    at: verifiedAt,
+    accuracyM: 12,
+    photoPath: "ci-location-photos/CEB-VND-2026-0007/req1.jpg",
+  };
+  const verified: VendorDoc = { ...stored, businessLocation: "10.293400,123.901200", locationVerification: verification };
+
+  it("toVendorDto exposes the verification without the uid or photo path; malformed → null", () => {
+    expect(toVendorDto(verified).locationVerification).toEqual({
+      byName: "Test Inspector",
+      at: "2026-12-01T02:00:00.000Z",
+      accuracyM: 12,
+      hasPhoto: true,
+    });
+    expect(toVendorDto(stored).locationVerification).toBeNull();
+    expect(toVendorDto({ ...verified, locationVerification: { byName: 3 } as never }).locationVerification).toBeNull();
   });
 });

@@ -27,6 +27,8 @@ export type VendorFields = {
   emergencyContactAddress: string;
   emergencyContactNumber: string;
   expiryDate: string;
+  /** Map pin as "lat,lng" (blank or absent = none). Not a duplicate-rule detail; never printed. */
+  businessLocation?: string;
 };
 
 export type VendorField = keyof VendorFields;
@@ -48,6 +50,7 @@ export const VENDOR_FIELDS: readonly VendorField[] = [
   "emergencyContactAddress",
   "emergencyContactNumber",
   "expiryDate",
+  "businessLocation",
 ];
 
 /** Max lengths of the free-text fields (after trimming and collapsing spaces). */
@@ -85,9 +88,14 @@ export const VENDOR_FORM_MESSAGES = {
   expiryRequired: "Enter the accreditation expiry date",
   expiryFormat: "Enter a real date as YYYY-MM-DD",
   expiryFuture: "Expiry date must be after today",
+  businessLocationFormat: "Pick the business location on the map again",
+  /** ci-location-live-view (D3): the address is fixed once the vendor is registered. */
+  businessAddressLocked: "The business address can't be changed after the vendor is registered",
+  /** ci-location-live-view (D1, D3): only the inspector app's CI Location sets the pin. */
+  businessLocationLocked: "The pin is set with CI Location in the app",
 } as const;
 
-export const DUPLICATE_REASON = "A vendor with this name is already registered in this association";
+export const DUPLICATE_REASON = "A vendor with the same details is already registered in this association";
 export const EXHAUSTED_REASON = "No more vendor IDs are available for this year";
 
 /** Per-row import warnings: the row is imported with the value left empty. */
@@ -104,8 +112,17 @@ export const IMPORT_WARNINGS = {
 // (commas: association lists write names as "LAST, FIRST MIDDLE").
 const NAME_CHARS = /^[A-Za-zÀ-ÖØ-öø-ÿ .,'-]+$/;
 const PH_MOBILE = /^(09\d{9}|\+639\d{9})$/;
-/** Association codes as written in the sheet titles, e.g. `(ABC)`. */
-export const ASSOCIATION_CODE = /^[A-Z0-9]{1,20}$/;
+/**
+ * Association codes as written in the sheet titles, e.g. `(ABC)` or `(SAVE-A)`: upper-case letters,
+ * digits and inner single dashes, max 20 characters. Use `isAssociationCode` (it also rejects `--`).
+ * Same rule as the portal's `association-sheet.ts`.
+ */
+export const ASSOCIATION_CODE = /^[A-Z0-9](?:[A-Z0-9-]{0,18}[A-Z0-9])?$/;
+
+/** True for an already normalized (upper-cased) association code. */
+export function isAssociationCode(code: string): boolean {
+  return ASSOCIATION_CODE.test(code) && !code.includes("--");
+}
 export const MAX_ASSOCIATION_NAME = 120;
 
 /** Removes spaces and dashes from a phone number. */
@@ -199,7 +216,7 @@ export function validateVendorFields(
   const nameError = checkName(values.fullName);
   if (nameError) errors.fullName = nameError;
 
-  if (!ASSOCIATION_CODE.test(normalizeAssociationCode(values.associationCode))) {
+  if (!isAssociationCode(normalizeAssociationCode(values.associationCode))) {
     errors.associationCode = m.associationRequired;
   }
 
@@ -231,12 +248,28 @@ export function validateVendorFields(
     errors.emergencyContactNumber = m.emergencyContactNumberFormat;
   }
 
+  const location = (values.businessLocation ?? "").trim();
+  if (location && parseBusinessLocation(location) === null) {
+    errors.businessLocation = m.businessLocationFormat;
+  }
+
   const expiry = values.expiryDate.trim();
   if (!expiry) errors.expiryDate = m.expiryRequired;
   else if (!parseIsoDate(expiry)) errors.expiryDate = m.expiryFormat;
   else if (!pastExpiryOk && (daysFrom(expiry, today) ?? 0) <= 0) errors.expiryDate = m.expiryFuture;
 
   return errors;
+}
+
+/**
+ * ci-location-live-view (D3, Q10): `issueVendor` refuses a pin. Anything other than an absent,
+ * `null` or blank `businessLocation` is a field error (older portal builds send `null`). Pure.
+ */
+export function issueLocationError(data: Record<string, unknown>): FieldErrors {
+  const value = data.businessLocation;
+  if (value === undefined || value === null) return {};
+  if (typeof value === "string" && !value.trim()) return {};
+  return { businessLocation: VENDOR_FORM_MESSAGES.businessLocationLocked };
 }
 
 export function hasErrors(errors: FieldErrors): boolean {
@@ -246,6 +279,24 @@ export function hasErrors(errors: FieldErrors): boolean {
 /** "Name must be 2 to 80 characters; Select an association" — the skipped-row reason format. */
 export function describeErrors(errors: FieldErrors): string {
   return VENDOR_FIELDS.map((f) => errors[f]).filter(Boolean).join("; ");
+}
+
+/** Philippine bounds for a business pin (catches swapped or garbage coordinates). */
+export const PH_BOUNDS = { south: 4.5, north: 21.5, west: 116, east: 127 } as const;
+const LOCATION = /^\s*(-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
+
+/**
+ * "lat,lng" inside the Philippines, normalized to 6 decimals ("10.293400,123.901200"); null when
+ * malformed or outside. Same rule as the portal's `business-location.ts`.
+ */
+export function parseBusinessLocation(raw: string): string | null {
+  const match = LOCATION.exec(raw);
+  if (!match) return null;
+  const lat = Number(match[1]);
+  const lng = Number(match[2]);
+  const b = PH_BOUNDS;
+  if (!(lat >= b.south && lat <= b.north && lng >= b.west && lng <= b.east)) return null;
+  return `${lat.toFixed(6)},${lng.toFixed(6)}`;
 }
 
 /** Validated, normalized vendor values ready to store (association name is added by the caller). */
@@ -266,6 +317,7 @@ export type PreparedVendor = {
   emergencyContactAddress: string | null;
   emergencyContactNumber: string | null;
   expiryDate: string;
+  businessLocation: string | null;
 };
 
 function orNull(value: string): string | null {
@@ -296,6 +348,7 @@ export function prepareVendor(values: VendorFields): PreparedVendor {
     emergencyContactAddress: orNull(values.emergencyContactAddress),
     emergencyContactNumber: emergencyPhone ? emergencyPhone : null,
     expiryDate: values.expiryDate.trim(),
+    businessLocation: (values.businessLocation ?? "").trim() ? parseBusinessLocation(values.businessLocation ?? "") : null,
   };
 }
 
@@ -313,7 +366,7 @@ export function prepareImportRow(values: VendorFields, today: IsoDateParts): Imp
   const errors: FieldErrors = {};
   const nameError = checkName(values.fullName);
   if (nameError) errors.fullName = nameError;
-  if (!ASSOCIATION_CODE.test(normalizeAssociationCode(values.associationCode))) {
+  if (!isAssociationCode(normalizeAssociationCode(values.associationCode))) {
     errors.associationCode = m.associationRequired;
   }
   if (!checkLength(values.businessType, "businessType")) errors.businessType = m.businessTypeLength;
@@ -360,13 +413,42 @@ export function prepareImportRow(values: VendorFields, today: IsoDateParts): Imp
   };
 }
 
-/** Duplicate rule: same name and association, unless both have a (different) date of birth. */
-export function isDuplicateOf(
-  a: Pick<PreparedVendor, "fullNameKey" | "associationCode" | "birthDate">,
-  b: Pick<PreparedVendor, "fullNameKey" | "associationCode" | "birthDate">,
-): boolean {
-  if (a.fullNameKey !== b.fullNameKey || a.associationCode !== b.associationCode) return false;
-  return !a.birthDate || !b.birthDate || a.birthDate === b.birthDate;
+/**
+ * Every vendor detail the duplicate rule compares. Not compared: `expiryDate` (an issue-time default,
+ * not a personal detail), photo, ID, QR, status and audit fields.
+ */
+export const DUPLICATE_FIELDS = [
+  "fullNameKey",
+  "associationCode",
+  "businessType",
+  "businessAddress",
+  "contactNumber",
+  "sex",
+  "birthDate",
+  "civilStatus",
+  "birthPlace",
+  "residentialAddress",
+  "registeredBarangay",
+  "emergencyContactName",
+  "emergencyContactAddress",
+  "emergencyContactNumber",
+] as const satisfies readonly (keyof PreparedVendor)[];
+
+export type DuplicateFields = { [K in (typeof DUPLICATE_FIELDS)[number]]?: string | null };
+
+/** Case-, space- and blank-insensitive form of one detail; null, undefined and "" are all "". */
+function detailKey(value: unknown): string {
+  return typeof value === "string" ? normalizeKey(value) : "";
+}
+
+/**
+ * Duplicate rule: two vendors are duplicates only when EVERY detail in `DUPLICATE_FIELDS` is the
+ * same, ignoring case and extra spaces (blank equals only blank). Same name and association with a
+ * different business type, address, contact, birth date, … is a different vendor. Old docs that
+ * lack an optional field count it as blank.
+ */
+export function isDuplicateOf(a: DuplicateFields, b: DuplicateFields): boolean {
+  return DUPLICATE_FIELDS.every((field) => detailKey(a[field]) === detailKey(b[field]));
 }
 
 function str(value: unknown): string {
@@ -391,6 +473,7 @@ export function readVendorFields(data: Record<string, unknown>): VendorFields {
     emergencyContactAddress: str(data.emergencyContactAddress),
     emergencyContactNumber: str(data.emergencyContactNumber),
     expiryDate: str(data.expiryDate),
+    businessLocation: str(data.businessLocation),
   };
 }
 

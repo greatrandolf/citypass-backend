@@ -320,3 +320,28 @@ describe("UA43 tier lifecycle and stale tokens", () => {
     }
   });
 });
+
+describe("ci-location-role AC5 scoped Admins and ciLocation", () => {
+  const email = (tag: string) => `qa-scope-ci-${tag}-${++seq}@example.test`;
+
+  it("an inspector + officer Admin cannot grant ciLocation; with ciLocation added it can", async () => {
+    for (const roles of [["ciLocation"], ["inspector", "ciLocation"]]) {
+      const address = email("deny");
+      expect(await failure(AV.call("createAccount", { name: "QA CI Denied", email: address, roles }))).toEqual(OUT_OF_SCOPE);
+      await expect(adminAuth().getUserByEmail(address)).rejects.toMatchObject({ code: "auth/user-not-found" });
+    }
+    const target = await fresh("u-ci-insp", ["inspector"]);
+    expect(await failure(AV.call("updateAccount", { uid: target, roles: ["inspector", "ciLocation"] }))).toEqual(OUT_OF_SCOPE);
+
+    const avciUid = await fresh("avci", ["officer", "inspector", "ciLocation", "admin"]);
+    const avci = await clientFor(avciUid);
+    clients.push(avci);
+    const created = await avci.call<WithActivation>("createAccount", { name: "QA CI Only", email: email("ok"), roles: ["ciLocation"] });
+    expect(created.account.roles).toEqual(["ciLocation"]);
+    expect((await adminAuth().getUser(created.account.uid)).customClaims).toEqual({ ciLocation: true });
+    expect((await avci.call<AccountDto>("updateAccount", { uid: target, roles: ["inspector", "ciLocation"] })).roles).toEqual([
+      "inspector",
+      "ciLocation",
+    ]);
+  });
+});

@@ -2,6 +2,13 @@
  * Staff role vocabulary. Each role is a boolean custom claim with the same key (`officer: true`, …)
  * and is mirrored in `officers/{uid}.roles`.
  *
+ * Module roles: `officer`, `inspector` (app Scanner), `streetSweeper`, `ccto` and `ciLocation`
+ * ("Credit Investigation Location", the app's CI Location tab and its callables). New roles are
+ * appended so the existing claim order never changes.
+ *
+ * App roles (`APP_ROLES`): the roles that may use the CityPass mobile app. Accounts without one are
+ * refused on the app channel (PIN enrollment, PIN sign-in, `checkActivation` `channel: "mobile"`).
+ *
  * Tiers (Amendment A):
  * - `superAdmin`: every module and every account. An account with `superAdmin` always holds EVERY
  *   role in `ACCOUNT_ROLES` (claims and doc), written through `expandRoles` on every role write.
@@ -11,8 +18,22 @@
  */
 
 /** Feature modules an account can be given. */
-export const MODULE_ROLES = ["officer", "inspector", "streetSweeper", "ccto"] as const;
+export const MODULE_ROLES = ["officer", "inspector", "streetSweeper", "ccto", "ciLocation"] as const;
 export type ModuleRole = (typeof MODULE_ROLES)[number];
+
+/** Roles that may use the CityPass mobile app (ci-location-role D4). */
+export const APP_ROLES = ["inspector", "ciLocation", "streetSweeper"] as const;
+export type AppRole = (typeof APP_ROLES)[number];
+
+/** Why an account is refused on the app channel; `details.reason` of the error. */
+export const NO_APP_ROLE_REASON = "no-app-role";
+export const NO_APP_ROLE_MESSAGE =
+  "This account can't use the CityPass app. Ask your administrator for the Inspector or Credit Investigation Location role.";
+
+/** True when `roles` holds at least one app role. An unexpanded `["superAdmin"]` has none. Pure. */
+export function hasAppRole(roles: readonly AccountRole[]): boolean {
+  return APP_ROLES.some((role) => roles.includes(role));
+}
 
 /** Account-administration tiers. */
 export const TIER_ROLES = ["admin", "superAdmin"] as const;

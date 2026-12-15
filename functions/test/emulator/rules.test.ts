@@ -12,7 +12,7 @@ import { PROJECT_ID } from "./helpers.js";
 
 const BACKEND = resolve(__dirname, "../../..");
 /** Every staff role: what an expanded Super Admin holds (Amendment A). */
-const ALL = ["officer", "inspector", "streetSweeper", "ccto", "admin", "superAdmin"];
+const ALL = ["officer", "inspector", "streetSweeper", "ccto", "ciLocation", "admin", "superAdmin"];
 const VID = "CEB-VND-2026-0418";
 
 let env: RulesTestEnvironment;
@@ -45,6 +45,7 @@ beforeEach(async () => {
     await db.doc("officers/ccto1").set({ name: "C", active: true, roles: ["ccto"] });
     await db.doc("officers/admin1").set({ name: "A", active: true, roles: ["admin"] });
     await db.doc("officers/inspector1").set({ name: "N", active: true, roles: ["inspector"] });
+    await db.doc("officers/cionly1").set({ name: "CI", active: true, roles: ["ciLocation"] });
     await db.doc("officers/demoted1").set({ name: "D", active: true, roles: ["streetSweeper"] });
     // Amendment A (UA45).
     await db.doc("officers/super1").set({ name: "SA", active: true, roles: ALL });
@@ -61,6 +62,7 @@ const inactive = () => env.authenticatedContext("inactive1", { officer: true });
 const claimNoDoc = () => env.authenticatedContext("nodoc1", { officer: true });
 const plainUser = () => env.authenticatedContext("user1", {});
 const inspector = () => env.authenticatedContext("inspector1", { inspector: true });
+const ciOnly = () => env.authenticatedContext("cionly1", { ciLocation: true });
 const anon = () => env.unauthenticatedContext();
 const sweeper = () => env.authenticatedContext("sweeper1", { streetSweeper: true });
 const ccto = () => env.authenticatedContext("ccto1", { ccto: true });
@@ -125,6 +127,26 @@ describe("Firestore rules", () => {
   });
 });
 
+describe("Firestore rules: investigationNotes (inspector-reports-log AC8)", () => {
+  beforeEach(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc("scans/s1/investigationNotes/n1").set({ by: "officer1", text: "x", from: null, to: null });
+    });
+  });
+
+  it("no client can read, list or write the investigation history, not even an officer or a Super Admin", async () => {
+    for (const ctx of [officer(), superAdmin(), adminOfficer(), inspector(), adminOnly(), sweeper(), plainUser(), anon()]) {
+      const db = ctx.firestore();
+      await assertFails(db.doc("scans/s1/investigationNotes/n1").get());
+      await assertFails(db.collection("scans/s1/investigationNotes").get());
+      await assertFails(db.collectionGroup("investigationNotes").get());
+      await assertFails(db.doc("scans/s1/investigationNotes/n2").set({ by: "officer1", text: "y" }));
+      await assertFails(db.doc("scans/s1/investigationNotes/n1").update({ text: "changed" }));
+      await assertFails(db.doc("scans/s1/investigationNotes/n1").delete());
+    }
+  });
+});
+
 describe("Firestore rules: user accounts (UA13)", () => {
   it("activationTokens and staffDevices are server-only, even for admins", async () => {
     for (const ctx of [anon(), officer(), adminOnly(), sweeper(), inspector()]) {
@@ -140,8 +162,8 @@ describe("Firestore rules: user accounts (UA13)", () => {
     }
   });
 
-  it("inspector, streetSweeper, ccto and admin-only tokens cannot read vendors or associations", async () => {
-    for (const ctx of [inspector(), sweeper(), ccto(), adminOnly(), demoted()]) {
+  it("inspector, streetSweeper, ccto, ciLocation and admin-only tokens cannot read vendors or associations", async () => {
+    for (const ctx of [inspector(), sweeper(), ccto(), ciOnly(), adminOnly(), demoted()]) {
       await assertFails(ctx.firestore().doc(`vendors/${VID}`).get());
       await assertFails(ctx.firestore().collection("vendors").get());
       await assertFails(ctx.firestore().doc("associations/TVA").get());
@@ -155,6 +177,8 @@ describe("Firestore rules: user accounts (UA13)", () => {
       [ccto(), "ccto1"],
       [adminOnly(), "admin1"],
       [inspector(), "inspector1"],
+      // ci-location-role AC13.
+      [ciOnly(), "cionly1"],
     ];
     for (const [ctx, uid] of own) {
       await assertSucceeds(ctx.firestore().doc(`officers/${uid}`).get());
@@ -263,6 +287,17 @@ describe("Storage rules", () => {
     await assertFails(put(inspector(), `vendor-photos/${VID}/seed.png`, 1024, "image/png"));
     await assertFails(inspector().storage().ref(`vendor-photos/${VID}/seed.png`).delete());
   });
+
+  it("ci-location-role AC12: ciLocation tokens can read photos but not write or delete them", async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.storage().ref(`vendor-photos/${VID}/seed.png`).put(png(16), { contentType: "image/png" });
+    });
+    await assertSucceeds(ciOnly().storage().ref(`vendor-photos/${VID}/seed.png`).getMetadata());
+    await assertSucceeds(ciOnly().storage().ref(`vendor-photos/${VID}/seed.png`).getDownloadURL());
+    await assertFails(put(ciOnly(), `vendor-photos/${VID}/seed.png`, 1024, "image/png"));
+    await assertFails(put(ciOnly(), `vendor-photos/${VID}/new.png`, 1024, "image/png"));
+    await assertFails(ciOnly().storage().ref(`vendor-photos/${VID}/seed.png`).delete());
+  });
 });
 
 /** scan-report-photo Amendment A1: report photos are written only by the callable (Admin SDK). */
@@ -300,6 +335,83 @@ describe("Storage rules: scan-reports (scan-report-photo AC12)", () => {
     await assertSucceeds(superAdmin().storage().ref(PATH).getMetadata());
     for (const ctx of [onlySuper(), inspector(), officer(), sweeper(), ccto(), plainUser(), anon()]) {
       await assertFails(ctx.storage().ref(PATH).getMetadata());
+    }
+  });
+});
+
+/** ci-location-verification AC33: storefront photos and the pin history are server-only. */
+describe("Rules: CI Location (AC33)", () => {
+  const PATH = `ci-location-photos/${VID}/0b6f0c1e-7d0a-4a51-9c39-2f5d3c1b9e10.jpg`;
+  const jpeg = () => {
+    const data = new Uint8Array(1024);
+    data.set([0xff, 0xd8, 0xff]);
+    return data;
+  };
+
+  beforeEach(async () => {
+    await env.clearStorage();
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.storage().ref(PATH).put(jpeg(), { contentType: "image/jpeg" });
+      await ctx.firestore().doc(`vendors/${VID}/locationHistory/h1`).set({ method: "on-site", previous: null, next: "10.293400,123.901200" });
+    });
+  });
+
+  it("no client reads, writes or deletes storefront photos, not even an officer, inspector, admin or Super Admin", async () => {
+    for (const ctx of [officer(), inspector(), ciOnly(), adminOnly(), adminOfficer(), superAdmin(), onlySuper(), sweeper(), plainUser(), anon()]) {
+      const storage = ctx.storage();
+      await assertFails(storage.ref(PATH).getMetadata());
+      await assertFails(storage.ref(PATH).getDownloadURL());
+      await assertFails(storage.ref(PATH).put(jpeg(), { contentType: "image/jpeg" }).then(() => undefined));
+      await assertFails(storage.ref(`ci-location-photos/${VID}/mine.jpg`).put(jpeg(), { contentType: "image/jpeg" }).then(() => undefined));
+      await assertFails(storage.ref(PATH).delete());
+    }
+  });
+
+  it("no client reads, lists or writes vendors/{id}/locationHistory", async () => {
+    for (const ctx of [officer(), inspector(), adminOnly(), adminOfficer(), superAdmin(), onlySuper(), plainUser(), anon()]) {
+      const db = ctx.firestore();
+      await assertFails(db.doc(`vendors/${VID}/locationHistory/h1`).get());
+      await assertFails(db.collection(`vendors/${VID}/locationHistory`).get());
+      await assertFails(db.collectionGroup("locationHistory").get());
+      await assertFails(db.doc(`vendors/${VID}/locationHistory/h2`).set({ method: "portal" }));
+      await assertFails(db.doc(`vendors/${VID}/locationHistory/h1`).update({ next: null }));
+      await assertFails(db.doc(`vendors/${VID}/locationHistory/h1`).delete());
+    }
+    // The vendor doc itself stays readable for officers, as before.
+    await assertSucceeds(officer().firestore().doc(`vendors/${VID}`).get());
+  });
+});
+
+/** ci-location-live-view AC12: the portal's live dialog listens to vendors/{id} with no rules change. */
+describe("Rules: live vendor listen (live-view AC12)", () => {
+  type Ctx = ReturnType<typeof officer>;
+  /** Resolves with the first snapshot of a single-document listen, rejects on a listen error. */
+  const listen = (ctx: Ctx) =>
+    new Promise<unknown>((resolveSnap, reject) => {
+      const unsubscribe = ctx
+        .firestore()
+        .doc(`vendors/${VID}`)
+        .onSnapshot(
+          (snap) => {
+            unsubscribe();
+            resolveSnap(snap);
+          },
+          (error) => {
+            unsubscribe();
+            reject(error);
+          },
+        );
+    });
+
+  it("an active officer can get and listen to vendors/{id}", async () => {
+    await assertSucceeds(officer().firestore().doc(`vendors/${VID}`).get());
+    await assertSucceeds(listen(officer()));
+  });
+
+  it("an inspector-only account, an inactive officer and a signed-out user are denied", async () => {
+    for (const ctx of [inspector(), inactive(), anon()]) {
+      await assertFails(ctx.firestore().doc(`vendors/${VID}`).get());
+      await assertFails(listen(ctx));
     }
   });
 });

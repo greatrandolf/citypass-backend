@@ -13,6 +13,8 @@ const TABLE: [string, AccountRole[], boolean, boolean, boolean][] = [
   ["[officer, inspector]", ["officer", "inspector"], true, true, false],
   ["[streetSweeper]", ["streetSweeper"], true, false, true],
   ["[ccto]", ["ccto"], true, false, false],
+  ["[ciLocation] (ci-location-role Q4)", ["ciLocation"], true, false, false],
+  ["[inspector, ciLocation]", ["inspector", "ciLocation"], true, false, false],
   ["[inspector, streetSweeper]", ["inspector", "streetSweeper"], true, false, false],
   ["[admin, inspector]", ["admin", "inspector"], true, false, false],
   ["ACCOUNT_ROLES (super admin)", [...ACCOUNT_ROLES], true, false, false],
@@ -33,6 +35,13 @@ describe("canManage / canGrant (UA35)", () => {
     ]);
   });
 
+  it("Q4: an Admin with ciLocation in its modules may manage and grant CI accounts", () => {
+    const ci: AccountScope = { tier: "admin", modules: ["inspector", "ciLocation"] };
+    expect(canManage(ci, ["ciLocation"])).toBe(true);
+    expect(canGrant(ci, ["inspector", "ciLocation"])).toBe(true);
+    expect(canGrant(ci, ["officer", "ciLocation"])).toBe(false);
+  });
+
   it("a legacy doc without a roles field is Super Admin only", () => {
     expect(canManage(SUPER, undefined)).toBe(true);
     expect(canManage(ADMIN_VENDOR, undefined)).toBe(false);
@@ -47,7 +56,7 @@ describe("canManage / canGrant (UA35)", () => {
 describe("scopeOf (UA35)", () => {
   it("null for module-only roles; admin + modules; super whenever superAdmin is present", () => {
     expect(scopeOf([])).toBeNull();
-    expect(scopeOf(["officer", "inspector", "streetSweeper", "ccto"])).toBeNull();
+    expect(scopeOf(["officer", "inspector", "streetSweeper", "ccto", "ciLocation"])).toBeNull();
     expect(scopeOf(["officer", "inspector", "admin"])).toEqual({ tier: "admin", modules: ["officer", "inspector"] });
     expect(scopeOf(["streetSweeper", "admin"])).toEqual({ tier: "admin", modules: ["streetSweeper"] });
     expect(scopeOf(["admin"])).toEqual({ tier: "admin", modules: [] });

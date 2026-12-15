@@ -12,6 +12,10 @@ import { accountRef, currentDevice, issueActivation, readDevices } from "./store
  * Issues a new 24 h activation token for an account the caller may manage, and revokes the previous
  * one in the same transaction. Enrolled phones keep working until a mobile redemption replaces
  * them (Q3/Q4). Out of scope: `permission-denied` `out-of-scope`, and nothing is revoked.
+ *
+ * The link sets a web portal password for every account; it enrolls a phone (PIN) only for accounts
+ * with an app role (ci-location-role Q1: the app channel refuses the others). The response has no QR,
+ * so nothing is withheld here.
  */
 export const regenerateActivation = callable<{ uid: string }, AccountWithActivationDto>(
   "regenerateActivation",
